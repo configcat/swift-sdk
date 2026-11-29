@@ -16,11 +16,7 @@ final class AutoPollingMode: PollingMode {
         self.maxInitWaitTimeInSeconds = min(max(maxInitWaitTimeInSeconds, 1), maximumIntervalInSeconds)
     }
 
-    var identifier: String {
-        get {
-            "a"
-        }
-    }
+    var identifier: String { "a" }
 }
 
 final class LazyLoadingMode: PollingMode {
@@ -30,17 +26,9 @@ final class LazyLoadingMode: PollingMode {
         self.cacheRefreshIntervalInSeconds = min(max(cacheRefreshIntervalInSeconds, 1), maximumIntervalInSeconds)
     }
 
-    var identifier: String {
-        get {
-            "l"
-        }
-    }
+    var identifier: String { "l" }
 }
 
 final class ManualPollingMode: PollingMode {
-    var identifier: String {
-        get {
-            "m"
-        }
-    }
+    var identifier: String { "m" }
 }

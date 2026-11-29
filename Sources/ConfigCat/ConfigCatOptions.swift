@@ -61,8 +61,7 @@ public final class ConfigCatOptions: NSObject {
 
 /// Hooks for events sent by `ConfigCatClient`.
 /// Handlers can run on different threads and may be invoked concurrently.
-/// Swift callers must explicitly hop to the appropriate actor before accessing actor-isolated state.
-// Callback registration is locked; handlers are invoked outside the lock.
+/// Callback registration is locked; handlers are invoked outside the lock.
 public final class Hooks: NSObject, @unchecked Sendable {
     private let mutex: Mutex = Mutex();
     private var onReadyWithSnapshot: [@Sendable (ConfigCatClientSnapshot) -> ()] = []

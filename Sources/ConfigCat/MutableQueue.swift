@@ -12,8 +12,6 @@ class MutableQueue<T> {
     }
 
     var isEmpty: Bool {
-        get {
-            store.isEmpty
-        }
+        store.isEmpty
     }
 }

@@ -42,7 +42,6 @@ final class URLSessionEngine: HttpEngine {
     }
 }
 
-/// Mutable fields are protected by a mutex to ensure thread safety.
 final class ConfigFetcher: NSObject, Sendable {
     private let log: InternalLogger
     private let httpEngine: HttpEngine

@@ -44,8 +44,7 @@ final class Mutex: @unchecked Sendable {
     }
 }
 
-/// Protects access to a value. Mutable references obtained from the value must
-/// not be used outside the lock unless they are independently synchronized.
+/// Protects access to a value.
 /// The lock is non-recursive; its closures must not re-enter the same instance.
 final class Locked<Value> {
     private let mutex = Mutex()

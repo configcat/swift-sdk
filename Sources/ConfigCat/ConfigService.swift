@@ -126,9 +126,7 @@ final class ConfigService: Sendable {
                 // Waiting for the client initialization.
                 // After the maxInitWaitTimeInSeconds timeout the client will be initialized and while the config is not ready
                 // the default value will be returned.
-                state.initTimer = DispatchSource.makeTimerSource()
-                state.initTimer?.schedule(deadline: .now() + .seconds(autoPoll.maxInitWaitTimeInSeconds))
-                state.initTimer?.setEventHandler(handler: { [weak self] in
+                state.startInitTimer(interval: autoPoll.maxInitWaitTimeInSeconds, handler: { [weak self] in
                     guard let this = self else {
                         return
                     }
@@ -153,7 +151,6 @@ final class ConfigService: Sendable {
                         this.callCompletions(pendingCompletions, result: .success(result.entry))
                     }
                 })
-                state.initTimer?.resume()
             }
         } else {
             let shouldSync = serviceState.withLock { state in
@@ -177,8 +174,8 @@ final class ConfigService: Sendable {
             if state.readyState == nil {
                 state.readyState = readyState
             }
-            state.pollTimer?.cancel()
-            state.initTimer?.cancel()
+            state.closePollTimer()
+            state.closeInitTimer()
             return (state.cachedEntry, readyState, state.takeAndClearCompletions(), state.takeAndClearReadyWaiters())
         }
         if let (entry, readyState, pendingCompletions, readyWaiters) = entryAndCompletions {
@@ -244,8 +241,7 @@ final class ConfigService: Sendable {
             if !state.started {
                 return true
             }
-            state.pollTimer?.cancel()
-            state.pollTimer = nil
+            state.closePollTimer()
             if let autoPoll = pollingMode as? AutoPollingMode {
                 startPoll(interval: autoPoll.autoPollIntervalInSeconds, state: state)
             }
@@ -521,7 +517,7 @@ final class ConfigService: Sendable {
         return .hasUpToDateFlagData
     }
 
-    /// This class is only used inside Locked, so it can't be modified without holding a mutex.
+    /// This class is only used inside Locked, ConfigService can't modify it without holding a lock.
     private final class ServiceState: @unchecked Sendable {
         var started: Bool = false
         var initialized: Bool = false
@@ -532,8 +528,8 @@ final class ConfigService: Sendable {
         var readyWaiters: [@Sendable (ClientCacheState) -> ()] = []
         var readyState: ClientCacheState?
         var fetchInProgress = false
-        var pollTimer: DispatchSourceTimer? = nil
-        var initTimer: DispatchSourceTimer? = nil
+        private var pollTimer: DispatchSourceTimer? = nil
+        private var initTimer: DispatchSourceTimer? = nil
 
         init(offline: Bool) {
             self.offline = offline
@@ -556,6 +552,23 @@ final class ConfigService: Sendable {
             pollTimer?.schedule(deadline: .now(), repeating: .seconds(interval))
             pollTimer?.setEventHandler(handler: handler)
             pollTimer?.resume()
+        }
+
+        func closePollTimer() {
+            pollTimer?.cancel()
+            pollTimer = nil
+        }
+
+        func startInitTimer(interval: Int, handler: @escaping () -> Void) {
+            initTimer = DispatchSource.makeTimerSource()
+            initTimer?.schedule(deadline: .now() + .seconds(interval))
+            initTimer?.setEventHandler(handler: handler)
+            initTimer?.resume()
+        }
+        
+        func closeInitTimer() {
+            initTimer?.cancel()
+            initTimer = nil
         }
     }
 }
