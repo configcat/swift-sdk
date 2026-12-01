@@ -314,7 +314,7 @@ final class ConfigService: Sendable {
         switch changedState {
         case .closed(let entry):
             completion(.success(entry))
-            return  
+            return
         case .changed(let entry):
             reportConfigChanged(entry: entry)
         case .unchanged:
