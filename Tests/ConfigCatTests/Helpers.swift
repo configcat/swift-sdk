@@ -32,16 +32,13 @@ extension JsonSerializable {
 
 func createTestConfigWithRules() -> Config {
     Config(preferences: .empty, settings: [
-        "key": Setting(value: SettingValue(boolValue: nil,
-                                           stringValue: "def",
-                                           doubleValue: nil,
-                                           intValue: nil),
+        "key": Setting(value: SettingValue(value: .string("def")),
                        variationId: "defVar",
                        percentageAttribute: "",
                        settingType: .string,
                        percentageOptions: [],
                        targetingRules: [
-                        TargetingRule(servedValue: ServedValue(value: SettingValue(boolValue: nil, stringValue: "fake1", doubleValue: nil, intValue: nil), variationId: "id1"),
+                        TargetingRule(servedValue: ServedValue(value: SettingValue(value: .string("fake1")), variationId: "id1"),
                                       conditions: [
                                         Condition(userCondition: UserCondition(stringValue: nil,
                                                                                doubleValue: nil,
@@ -52,7 +49,7 @@ func createTestConfigWithRules() -> Config {
                                                   prerequisiteFlagCondition: nil)
                                       ],
                                       percentageOptions: []),
-                        TargetingRule(servedValue: ServedValue(value: SettingValue(boolValue: nil, stringValue: "fake2", doubleValue: nil, intValue: nil), variationId: "id2"),
+                        TargetingRule(servedValue: ServedValue(value: SettingValue(value: .string("fake2")), variationId: "id2"),
                                       conditions: [
                                         Condition(userCondition: UserCondition(stringValue: nil,
                                                                                doubleValue: nil,
@@ -76,6 +73,25 @@ func loadResource(bundle: Bundle, path: String) -> String? {
         return nil
     }
     return content
+}
+
+func anyEq(a: Any?, b: Any?) -> Bool {
+    if a == nil && b == nil {
+        return true
+    }
+    guard let eq1 = a as? any Equatable, let eq2 = b as? any Equatable else {
+        return false
+    }
+    return eq1.isEqual(eq2)
+}
+
+private extension Equatable {
+    func isEqual(_ other: any Equatable) -> Bool {
+        guard let other = other as? Self else {
+            return false
+        }
+        return self == other
+    }
 }
 
 func parseDate(val: String) -> Date {
@@ -110,50 +126,68 @@ extension Array {
     }
 }
 
-class RecordingLogger: ConfigCatLogger {
-    var entries: [String] = []
+final class RecordingLogger: ConfigCatLogger {
+    let entries: Locked<[String]> = Locked([])
     
+    var logs: [String] {
+        entries.withLock { $0 }
+    }
+
     func debug(message: String) {
-        entries.append("DEBUG \(message)")
+        entries.withLock { e in
+            e.append("DEBUG \(message)")
+        }
     }
     
     func warning(message: String) {
-        entries.append("WARNING \(message)")
+        entries.withLock { e in
+            e.append("WARNING \(message)")
+        }
     }
     
     func info(message: String) {
-        entries.append("INFO \(message)")
+        entries.withLock { e in
+            e.append("INFO \(message)")
+        }
     }
     
     func error(message: String) {
-        entries.append("ERROR \(message)")
+        entries.withLock { e in
+            e.append("ERROR \(message)")
+        }
     }
     
     func reset() {
-        entries = []
+        entries.withLock { e in
+            e.removeAll()
+        }
     }
 }
 
-class TestDictionaryDataSource: OverrideDataSource {
-    private var settings: [String: Setting] = [:]
+final class TestDictionaryDataSource: OverrideDataSource {
+    public let behaviour: OverrideBehaviour
+    private let settings: [String: Setting]
 
     public init(source: [String: Any?], behaviour: OverrideBehaviour) {
-        super.init(behaviour: behaviour)
+        self.behaviour = behaviour
+        var settings: [String: Setting] = [:]
         for (key, value) in source {
             settings[key] = Setting.fromAnyValue(value: value)
         }
+        self.settings = settings
     }
 
-    public override func getOverrides() -> [String: Setting] {
+    public func getOverrides() -> [String: Setting] {
         settings
     }
 }
 
-class BundleResourceDataSource: OverrideDataSource {
-    private var settings: [String: Setting] = [:]
+final class BundleResourceDataSource: OverrideDataSource {
+    public let behaviour: OverrideBehaviour
+    private let settings: [String: Setting]
 
     public init(json: String, behaviour: OverrideBehaviour) throws {
-        super.init(behaviour: behaviour)
+        self.behaviour = behaviour
         let result = ConfigEntry.fromConfigJson(json: json, eTag: "", fetchTime: Date())
         switch result {
         case .success(let entry):
@@ -163,7 +197,7 @@ class BundleResourceDataSource: OverrideDataSource {
         }
     }
 
-    public override func getOverrides() -> [String: Setting] {
+    public func getOverrides() -> [String: Setting] {
         settings
     }
 }

@@ -37,17 +37,8 @@ extension Date {
     }
 }
 
-extension Equatable {
-    func isEqual(_ other: any Equatable) -> Bool {
-        guard let other = other as? Self else {
-            return false
-        }
-        return self == other
-    }
-}
-
 class Constants {
-    static let version: String = "11.3.2"
+    static let version: String = "12.0.0"
     static let configJsonName: String = "config_v6.json"
     static let configJsonCacheVersion: String = "v2"
     static let globalBaseUrl: String = "https://cdn-global.configcat.com"
@@ -60,6 +51,12 @@ class Utils {
     public static func generateCacheKey(sdkKey: String) -> String {
         let keyToHash = sdkKey + "_" + Constants.configJsonName + "_" + Constants.configJsonCacheVersion
         return String(keyToHash.sha1hex)
+    }
+
+    static func mask(_ value: String) -> String {
+        let suffixStart = value.index(value.endIndex, offsetBy: -min(6, value.count))
+        let maskedPrefix = value[..<suffixStart].map { $0 == "/" ? "/" : "*" }.joined()
+        return maskedPrefix + value[suffixStart...]
     }
     
     static func validateSdkKey(sdkKey: String, isCustomUrl: Bool) -> Bool {
@@ -75,16 +72,6 @@ class Utils {
         default:
             return false
         }
-    }
-    
-    static func anyEq(a: Any?, b: Any?) -> Bool {
-        if a == nil && b == nil {
-            return true
-        }
-        guard let eq1 = a as? any Equatable, let eq2 = b as? any Equatable else {
-            return false
-        }
-        return eq1.isEqual(eq2)
     }
     
     static func toJson(obj: Any) -> String {

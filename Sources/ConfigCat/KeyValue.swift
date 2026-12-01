@@ -1,11 +1,15 @@
 import Foundation
 
-public class KeyValue: NSObject {
-    public let key: String?
-    public let value: Any?
+public final class KeyValue: NSObject, Sendable {
+    @objc public let key: String?
+    private let storedValue: FlagValue
 
-    init(key: String?, value: Any?) {
+    @objc public var value: Any? {
+        storedValue.rawValue
+    }
+
+    init(key: String?, value: FlagValue) {
         self.key = key
-        self.value = value
+        self.storedValue = value
     }
 }

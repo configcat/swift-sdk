@@ -1,13 +1,8 @@
 import Foundation
 
-open class OverrideDataSource: NSObject {
-    let behaviour: OverrideBehaviour
+/// Custom data sources must support concurrent calls to `getOverrides()`.
+@objc public protocol OverrideDataSource: Sendable {
+    var behaviour: OverrideBehaviour { get }
 
-    public init(behaviour: OverrideBehaviour) {
-        self.behaviour = behaviour
-    }
-
-    @objc open func getOverrides() -> [String: Setting] {
-        [:]
-    }
+    @objc func getOverrides() -> [String: Setting]
 }

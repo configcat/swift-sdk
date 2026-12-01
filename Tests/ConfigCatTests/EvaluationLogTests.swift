@@ -105,7 +105,7 @@ class EvaluationLogTests: XCTestCase {
             }
             localSource = try! BundleResourceDataSource(json: overrideJson, behaviour: .localOnly)
         }
-        let client = ConfigCatClient(sdkKey: suite.sdkKey ?? randomSdkKey(), pollingMode: PollingModes.manualPoll(), logger: logger, httpEngine: nil, flagOverrides: localSource, logLevel: .info)
+        let client = ConfigCatClient(sdkKey: suite.sdkKey ?? randomSdkKey(), pollingMode: PollingModes.manualPoll(), logger: logger, httpEngine: nil, flagOverrides: localSource, logLevel: .info).ensureStarted()
         await client.forceRefresh()
         
         for test in suite.tests {
@@ -115,12 +115,10 @@ class EvaluationLogTests: XCTestCase {
                 return
             }
             let user = test.user == nil ? nil : ConfigCatUser(custom: test.user!)
-            let res = await client.getAnyValue(for: test.key, defaultValue: test.defaultVal, user: user)
-            
+            let result = await client.getValue(for: test.key, defaultValue: test.defaultVal, user: user)
+            XCTAssertEqual(test.returnVal, result, "\(test.returnVal) is not equal to \(result)")
             let exp = (test.user?.count ?? 0) > 1 ? expLogContent.removeTrailingNewLine().trimUserSection() : expLogContent.removeTrailingNewLine()
-            let logs = (test.user?.count ?? 0) > 1 ? logger.entries.joined(separator: "\n").trimUserSection() : logger.entries.joined(separator: "\n")
-            
-            XCTAssertTrue(Utils.anyEq(a: test.returnVal, b: res), "\(test.returnVal) is not equal to \(res ?? "invalid")")
+            let logs = (test.user?.count ?? 0) > 1 ? logger.logs.joined(separator: "\n").trimUserSection() : logger.logs.joined(separator: "\n")
             XCTAssertEqual(exp, logs)
         }
     }
@@ -129,12 +127,12 @@ class EvaluationLogTests: XCTestCase {
 
 class TestCase {
     let key: String
-    let defaultVal: Any
-    let returnVal: Any
+    let defaultVal: FlagValue
+    let returnVal: FlagValue
     let expectedLog: String
     let user: [String: Any]?
     
-    init(key: String, defaultVal: Any, returnVal: Any, expectedLog: String, user: [String : Any]?) {
+    init(key: String, defaultVal: FlagValue, returnVal: FlagValue, expectedLog: String, user: [String : Any]?) {
         self.key = key
         self.defaultVal = defaultVal
         self.returnVal = returnVal
@@ -144,8 +142,8 @@ class TestCase {
     
     static func fromJson(json: [String: Any]) -> TestCase {
         TestCase(key: json["key"] as? String ?? "",
-                 defaultVal: json["defaultValue"] as Any,
-                 returnVal: json["returnValue"] as Any,
+                 defaultVal: FlagValue.fromRaw(value: json["defaultValue"])!,
+                 returnVal: FlagValue.fromRaw(value: json["returnValue"])!,
                  expectedLog: json["expectedLog"] as? String ?? "",
                  user: json["user"] as? [String : Any])
     }

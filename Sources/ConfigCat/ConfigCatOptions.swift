@@ -48,7 +48,7 @@ public final class ConfigCatOptions: NSObject {
 }
 
 /// Defines the possible states of the internal cache.
-@objc public enum ClientCacheState: Int {
+@objc public enum ClientCacheState: Int, Sendable {
     /// No config data is available in the internal cache.
     case noFlagData
     /// Only config data provided by local flag override is available in the internal cache.
@@ -60,137 +60,128 @@ public final class ConfigCatOptions: NSObject {
 }
 
 /// Hooks for events sent by `ConfigCatClient`.
-public final class Hooks: NSObject {
-    private let mutex: Mutex = Mutex(recursive: true);
-    private var readyState: ClientCacheState?
-    private var onReady: [(ClientCacheState) -> ()] = []
-    private var onReadyWithSnapshot: [(ConfigCatClientSnapshot) -> ()] = []
-    private var onFlagEvaluated: [(EvaluationDetails) -> ()] = []
-    private var onConfigChanged: [(Config) -> ()] = []
-    private var onConfigChangedWithSnapshot: [(Config, ConfigCatClientSnapshot) -> ()] = []
-    private var onError: [(String) -> ()] = []
+/// Handlers can run on different threads and may be invoked concurrently.
+/// Callback registration is locked; handlers are invoked outside the lock.
+public final class Hooks: NSObject, @unchecked Sendable {
+    private let mutex: Mutex = Mutex();
+    private var onReadyWithSnapshot: [@Sendable (ConfigCatClientSnapshot) -> ()] = []
+    private var onFlagEvaluated: [@Sendable (EvaluationDetails) -> ()] = []
+    private var onConfigChanged: [@Sendable (Config) -> ()] = []
+    private var onConfigChangedWithSnapshot: [@Sendable (Config, ConfigCatClientSnapshot) -> ()] = []
+    private var onError: [@Sendable (String) -> ()] = []
 
     /**
-     Subscribes a handler to the `onReady` hook with a `ClientCacheState` parameter.
-     - Parameter handler: The handler to subscribe.
-     */
-    @objc public func addOnReady(handler: @escaping (ClientCacheState) -> ()) {
-        mutex.lock()
-        defer { mutex.unlock() }
-        if let readyState = self.readyState {
-            handler(readyState)
-        } else {
-            onReady.append(handler)
-        }
-    }
-    
-    /**
      Subscribes a handler to the `onReady` hook with a `ConfigCatClientSnapshot` parameter.
+
+     Use the snapshot's `cacheState` property to access the ready state.
      
-     Late subscriptions (through the `client.hooks` property) might not get notified if the client reached the ready state before the subscription.
+     Register through `ConfigCatOptions.hooks` before creating the client. Handlers added after
+     the client reaches the ready state are not notified.
      
      - Parameter handler: The handler to subscribe.
      */
-    @objc public func addOnReady(snapshotHandler: @escaping (ConfigCatClientSnapshot) -> ()) {
-        mutex.lock()
-        defer { mutex.unlock() }
-        onReadyWithSnapshot.append(snapshotHandler)
+    #if compiler(>=5.6)
+    @preconcurrency
+    #endif
+    @objc public func addOnReady(handler: @escaping @Sendable (ConfigCatClientSnapshot) -> ()) {
+        mutex.withLock {
+            onReadyWithSnapshot.append(handler)
+        }
     }
 
     /**
      Subscribes a handler to the `onFlagEvaluated` hook.
      - Parameter handler: The handler to subscribe.
      */
-    @objc public func addOnFlagEvaluated(handler: @escaping (EvaluationDetails) -> ()) {
-        mutex.lock()
-        defer { mutex.unlock() }
-        onFlagEvaluated.append(handler)
+    #if compiler(>=5.6)
+    @preconcurrency
+    #endif
+    @objc public func addOnFlagEvaluated(handler: @escaping @Sendable (EvaluationDetails) -> ()) {
+        mutex.withLock {
+            onFlagEvaluated.append(handler)
+        }
     }
 
-    /**
-     Subscribes a handler to the `onConfigChanged` hook.
-     - Parameter handler: The handler to subscribe.
-     */
-    @available(*, deprecated, message: "Use addOnConfigChanged(snapshotHandler:) instead.")
-    @objc public func addOnConfigChanged(handler: @escaping (Config) -> ()) {
-        mutex.lock()
-        defer { mutex.unlock() }
-        onConfigChanged.append(handler)
-    }
-    
     /**
      Subscribes a handler to the `onConfigChangedWithSnapshot` hook.
      - Parameter handler: The handler to subscribe.
      */
-    @objc public func addOnConfigChanged(snapshotHandler: @escaping (Config, ConfigCatClientSnapshot) -> ()) {
-        mutex.lock()
-        defer { mutex.unlock() }
-        onConfigChangedWithSnapshot.append(snapshotHandler)
+    #if compiler(>=5.6)
+    @preconcurrency
+    #endif
+    @objc public func addOnConfigChanged(handler: @escaping @Sendable (Config, ConfigCatClientSnapshot) -> ()) {
+        mutex.withLock {
+            onConfigChangedWithSnapshot.append(handler)
+        }
     }
 
     /**
      Subscribes a handler to the `onError` hook.
      - Parameter handler: The handler to subscribe.
      */
-    @objc public func addOnError(handler: @escaping (String) -> ()) {
-        mutex.lock()
-        defer { mutex.unlock() }
-        onError.append(handler)
+    #if compiler(>=5.6)
+    @preconcurrency
+    #endif
+    @objc public func addOnError(handler: @escaping @Sendable (String) -> ()) {
+        mutex.withLock {
+            onError.append(handler)
+        }
     }
 
     func invokeOnReady(snapshotBuilder: SnapshotBuilderProtocol, inMemoryResult: InMemoryResult) {
-        mutex.lock()
-        defer { mutex.unlock() }
-        readyState = inMemoryResult.cacheState
-        for item in onReady {
-            item(inMemoryResult.cacheState);
-        }
-        if !onReadyWithSnapshot.isEmpty {
+        let callbacks = snapshotReadyCallbacks()
+        invokeReadyCallbacks(callbacks: callbacks, snapshotBuilder: snapshotBuilder, inMemoryResult: inMemoryResult)
+    }
+
+    func snapshotReadyCallbacks() -> [@Sendable (ConfigCatClientSnapshot) -> Void] {
+        return mutex.withLock { onReadyWithSnapshot }
+    }
+
+    func invokeReadyCallbacks(callbacks: [@Sendable (ConfigCatClientSnapshot) -> Void], snapshotBuilder: SnapshotBuilderProtocol, inMemoryResult: InMemoryResult) {
+        if !callbacks.isEmpty {
             let snapshot = snapshotBuilder.buildSnapshot(inMemoryResult: inMemoryResult)
-            for item in onReadyWithSnapshot {
+            for item in callbacks {
                 item(snapshot);
             }
         }
     }
 
     func invokeOnConfigChanged(snapshotBuilder: SnapshotBuilderProtocol, inMemoryResult: InMemoryResult) {
-        mutex.lock()
-        defer { mutex.unlock() }
-        for item in onConfigChanged {
+        let (changedCallbacks, snapshotCallbacks) = mutex.withLock {
+            return (onConfigChanged, onConfigChangedWithSnapshot)
+        }
+        for item in changedCallbacks {
             item(inMemoryResult.entry.config);
         }
-        if !onConfigChangedWithSnapshot.isEmpty {
+        if !snapshotCallbacks.isEmpty {
             let snapshot = snapshotBuilder.buildSnapshot(inMemoryResult: inMemoryResult)
-            for item in onConfigChangedWithSnapshot {
+            for item in snapshotCallbacks {
                 item(inMemoryResult.entry.config, snapshot);
             }
         }
     }
 
     func invokeOnFlagEvaluated(details: EvaluationDetails) {
-        mutex.lock()
-        defer { mutex.unlock() }
-        for item in onFlagEvaluated {
+        let evaluatedCallbacks = mutex.withLock { onFlagEvaluated }
+        for item in evaluatedCallbacks {
             item(details);
         }
     }
 
     func invokeOnError(error: String) {
-        mutex.lock()
-        defer { mutex.unlock() }
-        for item in onError {
+        let errorCallbacks = mutex.withLock { onError }
+        for item in errorCallbacks {
             item(error);
         }
     }
 
     func clear() {
-        mutex.lock()
-        defer { mutex.unlock() }
-        onError.removeAll()
-        onFlagEvaluated.removeAll()
-        onConfigChanged.removeAll()
-        onReady.removeAll()
-        onConfigChangedWithSnapshot.removeAll()
-        onReadyWithSnapshot.removeAll()
+        mutex.withLock {
+            onError = []
+            onFlagEvaluated = []
+            onConfigChanged = []
+            onConfigChangedWithSnapshot = []
+            onReadyWithSnapshot = []
+        }
     }
 }

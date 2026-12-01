@@ -178,7 +178,7 @@ class ConfigCatClientTests: XCTestCase {
         engine.enqueueResponse(response: Response(body: String(format: testJsonFormat, "s", "\"test\"", "1"), statusCode: 200))
         engine.enqueueResponse(response: Response(body: String(format: testJsonFormat, "s", "\"test2\"", "1"), statusCode: 200))
 
-        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.lazyLoad(cacheRefreshIntervalInSeconds: 120), logger: NoLogger(), httpEngine: engine)
+        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.lazyLoad(cacheRefreshIntervalInSeconds: 120), logger: NoLogger(), httpEngine: engine).ensureStarted()
 
         let expectation1 = self.expectation(description: "wait for response")
         client.getValue(for: "fakeKey", defaultValue: "") { value in
@@ -202,7 +202,7 @@ class ConfigCatClientTests: XCTestCase {
         engine.enqueueResponse(response: Response(body: String(format: testJsonFormat, "s", "\"test\"", "1"), statusCode: 200))
         engine.enqueueResponse(response: Response(body: String(format: testJsonFormat, "s", "\"test2\"", "1"), statusCode: 200))
 
-        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.autoPoll(autoPollIntervalInSeconds: 120), logger: NoLogger(), httpEngine: engine)
+        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.autoPoll(autoPollIntervalInSeconds: 120), logger: NoLogger(), httpEngine: engine).ensureStarted()
 
         let expectation1 = self.expectation(description: "wait for response")
         client.getValue(for: "fakeKey", defaultValue: "") { value in
@@ -224,7 +224,7 @@ class ConfigCatClientTests: XCTestCase {
     func testFailingAutoPoll() {
         let engine = MockEngine()
         engine.enqueueResponse(response: Response(body: "", statusCode: 500))
-        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.autoPoll(autoPollIntervalInSeconds: 120), logger: NoLogger(), httpEngine: engine)
+        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.autoPoll(autoPollIntervalInSeconds: 120), logger: NoLogger(), httpEngine: engine).ensureStarted()
         let expectation1 = self.expectation(description: "wait for response")
         client.getValue(for: "fakeKey", defaultValue: "") { value in
             XCTAssertEqual("", value)
@@ -241,7 +241,7 @@ class ConfigCatClientTests: XCTestCase {
         try cache.write(for: cacheKey, value: testStringJson.toEntryFromConfigString().cacheString)
         engine.enqueueResponse(response: Response(body: "", statusCode: 500))
 
-        let client = ConfigCatClient(sdkKey: sdkKey, pollingMode: PollingModes.autoPoll(autoPollIntervalInSeconds: 120), logger: NoLogger(), httpEngine: engine, configCache: cache)
+        let client = ConfigCatClient(sdkKey: sdkKey, pollingMode: PollingModes.autoPoll(autoPollIntervalInSeconds: 120), logger: NoLogger(), httpEngine: engine, configCache: cache).ensureStarted()
         let expectation = self.expectation(description: "wait for response")
         client.getValue(for: "fakeKey", defaultValue: "") { value in
             XCTAssertEqual("fake", value)
@@ -258,7 +258,7 @@ class ConfigCatClientTests: XCTestCase {
         try cache.write(for: cacheKey, value: testStringJson.toEntryFromConfigString().cacheString)
         engine.enqueueResponse(response: Response(body: "", statusCode: 500))
 
-        let client = ConfigCatClient(sdkKey: sdkKey, pollingMode: PollingModes.autoPoll(autoPollIntervalInSeconds: 120), logger: NoLogger(), httpEngine: engine, configCache: cache)
+        let client = ConfigCatClient(sdkKey: sdkKey, pollingMode: PollingModes.autoPoll(autoPollIntervalInSeconds: 120), logger: NoLogger(), httpEngine: engine, configCache: cache).ensureStarted()
         let expectation = self.expectation(description: "wait for response")
         client.forceRefresh { _ in
             client.getValue(for: "fakeKey", defaultValue: "") { value in
@@ -272,7 +272,7 @@ class ConfigCatClientTests: XCTestCase {
     func testFailingAutoPollRefresh() {
         let engine = MockEngine()
         engine.enqueueResponse(response: Response(body: "", statusCode: 500))
-        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.autoPoll(autoPollIntervalInSeconds: 120), logger: NoLogger(), httpEngine: engine)
+        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.autoPoll(autoPollIntervalInSeconds: 120), logger: NoLogger(), httpEngine: engine).ensureStarted()
         let expectation1 = self.expectation(description: "wait for response")
         client.forceRefresh { _ in
             client.getValue(for: "fakeKey", defaultValue: "") { value in
@@ -286,7 +286,7 @@ class ConfigCatClientTests: XCTestCase {
     func testFailingExpiringCache() {
         let engine = MockEngine()
         engine.enqueueResponse(response: Response(body: "", statusCode: 500))
-        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.lazyLoad(cacheRefreshIntervalInSeconds: 120), logger: NoLogger(), httpEngine: engine)
+        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.lazyLoad(cacheRefreshIntervalInSeconds: 120), logger: NoLogger(), httpEngine: engine).ensureStarted()
         let expectation1 = self.expectation(description: "wait for response")
         client.getValue(for: "fakeKey", defaultValue: "") { value in
             XCTAssertEqual("", value)
@@ -303,8 +303,8 @@ class ConfigCatClientTests: XCTestCase {
         client.forceRefresh { _ in
             client.getAllValues { allValues in
                 XCTAssertEqual(2, allValues.count)
-                XCTAssertEqual(true, allValues["key1"] as! Bool)
-                XCTAssertEqual(false, allValues["key2"] as! Bool)
+                XCTAssertEqual(.bool(true), allValues["key1"])
+                XCTAssertEqual(.bool(false), allValues["key2"])
                 expectation1.fulfill()
             }
         }
@@ -314,7 +314,7 @@ class ConfigCatClientTests: XCTestCase {
     func testAutoPollUserAgentHeader() {
         let engine = MockEngine()
         engine.enqueueResponse(response: Response(body: testStringJson, statusCode: 200))
-        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.autoPoll(), logger: NoLogger(), httpEngine: engine)
+        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.autoPoll(), logger: NoLogger(), httpEngine: engine).ensureStarted()
         let expectation = self.expectation(description: "wait for response")
         client.forceRefresh { _ in
             client.getValue(for: "fakeKey", defaultValue: "") { value in
@@ -329,7 +329,7 @@ class ConfigCatClientTests: XCTestCase {
     func testLazyUserAgentHeader() {
         let engine = MockEngine()
         engine.enqueueResponse(response: Response(body: testStringJson, statusCode: 200))
-        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.lazyLoad(), logger: NoLogger(), httpEngine: engine)
+        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.lazyLoad(), logger: NoLogger(), httpEngine: engine).ensureStarted()
         let expectation = self.expectation(description: "wait for response")
         client.forceRefresh { _ in
             client.getValue(for: "fakeKey", defaultValue: "") { value in
@@ -344,7 +344,7 @@ class ConfigCatClientTests: XCTestCase {
     func testGetValueDetailsWithError() {
         let engine = MockEngine()
         engine.enqueueResponse(response: Response(body: "", statusCode: 500))
-        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.lazyLoad(), logger: NoLogger(), httpEngine: engine)
+        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.lazyLoad(), logger: NoLogger(), httpEngine: engine).ensureStarted()
         let expectation = self.expectation(description: "wait for response")
         client.getValueDetails(for: "fakeKey", defaultValue: "") { details in
             XCTAssertEqual("", details.value)
@@ -358,7 +358,7 @@ class ConfigCatClientTests: XCTestCase {
     func testManualPollUserAgentHeader() {
         let engine = MockEngine()
         engine.enqueueResponse(response: Response(body: testStringJson, statusCode: 200))
-        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.manualPoll(), logger: NoLogger(), httpEngine: engine)
+        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.manualPoll(), logger: NoLogger(), httpEngine: engine).ensureStarted()
         let expectation = self.expectation(description: "wait for response")
         client.forceRefresh { _ in
             client.getValue(for: "fakeKey", defaultValue: "") { value in
@@ -443,11 +443,11 @@ class ConfigCatClientTests: XCTestCase {
         engine.enqueueResponse(response: Response(body: testStringJson, statusCode: 200))
         let hooks = Hooks()
         let ready = expectation(description: "offline ready hook called")
-        hooks.addOnReady { st in
-            XCTAssertEqual(ClientCacheState.noFlagData, st)
+        hooks.addOnReady { snapshot in
+            XCTAssertEqual(ClientCacheState.noFlagData, snapshot.cacheState)
             ready.fulfill()
         }
-        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.autoPoll(), logger: NoLogger(), httpEngine: engine, hooks: hooks, offline: true)
+        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.autoPoll(), logger: NoLogger(), httpEngine: engine, hooks: hooks, offline: true).ensureStarted()
         let value = expectation(description: "value returned")
         client.getValue(for: "fakeKey", defaultValue: "") { _ in
             value.fulfill()
@@ -460,7 +460,7 @@ class ConfigCatClientTests: XCTestCase {
     func testDefaultUser() {
         let engine = MockEngine()
         engine.enqueueResponse(response: Response(body: createTestConfigWithRules().toJsonString(), statusCode: 200))
-        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.manualPoll(), logger: NoLogger(), httpEngine: engine)
+        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.manualPoll(), logger: NoLogger(), httpEngine: engine).ensureStarted()
         let expectation = self.expectation(description: "wait for response")
         client.forceRefresh { _ in
             expectation.fulfill()
@@ -505,18 +505,19 @@ class ConfigCatClientTests: XCTestCase {
         let changed = expectation(description: "config changed hook called")
         let ready = expectation(description: "ready hook called")
         hooks.addOnError { e in
-            XCTAssertTrue(e.starts(with: "Your SDK Key seems to be wrong. You can find the valid SDK Key at https://app.configcat.com/sdkkey."))
+            XCTAssertTrue(e.starts(with: "Your SDK Key seems to be wrong: '"))
+            XCTAssertTrue(e.contains("You can find the valid SDK Key at https://app.configcat.com/sdkkey."))
             XCTAssertTrue(e.contains("404"))
             error.fulfill()
         }
-        hooks.addOnReady { state in
-            XCTAssertEqual(ClientCacheState.noFlagData, state)
+        hooks.addOnReady { snapshot in
+            XCTAssertEqual(ClientCacheState.noFlagData, snapshot.cacheState)
             ready.fulfill()
         }
-        hooks.addOnConfigChanged { _ in
+        hooks.addOnConfigChanged { (_, _) in
             changed.fulfill()
         }
-        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.manualPoll(), logger: NoLogger(), httpEngine: engine, hooks: hooks)
+        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.manualPoll(), logger: NoLogger(), httpEngine: engine, hooks: hooks).ensureStarted()
         let expectation = self.expectation(description: "wait for response")
         client.forceRefresh { r in
             XCTAssertTrue(r.success)
@@ -532,18 +533,10 @@ class ConfigCatClientTests: XCTestCase {
 
         wait(for: [error, changed, ready], timeout: 5)
         
-        let expectation3 = self.expectation(description: "wait for ready second time")
-        client.hooks.addOnReady { state in
-            XCTAssertEqual(ClientCacheState.noFlagData, state)
-            expectation3.fulfill()
-        }
-        let expectation4 = self.expectation(description: "wait for ready third time")
-        client.hooks.addOnReady { state in
-            XCTAssertEqual(ClientCacheState.noFlagData, state)
-            expectation4.fulfill()
-        }
-        
-        wait(for: [expectation3, expectation4], timeout: 5)
+        let lateReady = self.expectation(description: "late ready handler is not called")
+        lateReady.isInverted = true
+        client.hooks.addOnReady(handler: { _ in lateReady.fulfill() })
+        wait(for: [lateReady], timeout: 0.1)
     }
 
     func testHooksSub() {
@@ -556,17 +549,19 @@ class ConfigCatClientTests: XCTestCase {
         let changed = expectation(description: "config changed hook called")
         let ready = expectation(description: "ready hook called")
         client.hooks.addOnError { e in
-            XCTAssertTrue(e.starts(with: "Your SDK Key seems to be wrong. You can find the valid SDK Key at https://app.configcat.com/sdkkey."))
+            XCTAssertTrue(e.starts(with: "Your SDK Key seems to be wrong: '"))
+            XCTAssertTrue(e.contains("You can find the valid SDK Key at https://app.configcat.com/sdkkey."))
             XCTAssertTrue(e.contains("404"))
             error.fulfill()
         }
-        client.hooks.addOnConfigChanged { _ in
+        client.hooks.addOnConfigChanged { (_, _) in
             changed.fulfill()
         }
-        client.hooks.addOnReady { state in
-            XCTAssertEqual(ClientCacheState.noFlagData, state)
+        client.hooks.addOnReady { snapshot in
+            XCTAssertEqual(ClientCacheState.noFlagData, snapshot.cacheState)
             ready.fulfill()
         }
+        client.start()
 
         let expectation = self.expectation(description: "wait for response")
         client.forceRefresh { r in
@@ -591,14 +586,15 @@ class ConfigCatClientTests: XCTestCase {
         
         let expectation = self.expectation(description: "wait for response")
         
-        client.hooks.addOnReady { state in
-            XCTAssertEqual(ClientCacheState.hasUpToDateFlagData, state)
+        client.hooks.addOnReady { snapshot in
+            XCTAssertEqual(ClientCacheState.hasUpToDateFlagData, snapshot.cacheState)
             client.getValue(for: "fakeKey", defaultValue: "") { val in
                 XCTAssertEqual("fake", val)
                 expectation.fulfill()
             }
         }
 
+        client.start()
         wait(for: [expectation], timeout: 5)
     }
     
@@ -609,14 +605,15 @@ class ConfigCatClientTests: XCTestCase {
         
         let expectation = self.expectation(description: "wait for response")
         
-        client.hooks.addOnReady { state in
-            XCTAssertEqual(ClientCacheState.hasUpToDateFlagData, state)
+        client.hooks.addOnReady { readySnapshot in
+            XCTAssertEqual(ClientCacheState.hasUpToDateFlagData, readySnapshot.cacheState)
             let snapshot = client.snapshot()
             let val = snapshot.getValue(for: "fakeKey", defaultValue: "")
             XCTAssertEqual("fake", val)
             expectation.fulfill()
         }
 
+        client.start()
         wait(for: [expectation], timeout: 5)
     }
 
@@ -626,7 +623,7 @@ class ConfigCatClientTests: XCTestCase {
         let sdkKey = randomSdkKey()
         let cacheKey = Utils.generateCacheKey(sdkKey: sdkKey)
         engine.enqueueResponse(response: Response(body: testStringJson, statusCode: 200))
-        let client = ConfigCatClient(sdkKey: sdkKey, pollingMode: PollingModes.lazyLoad(), logger: NoLogger(), httpEngine: engine, configCache: cache)
+        let client = ConfigCatClient(sdkKey: sdkKey, pollingMode: PollingModes.lazyLoad(), logger: NoLogger(), httpEngine: engine, configCache: cache).ensureStarted()
 
         let expectation = self.expectation(description: "wait for response")
         client.getValue(for: "fakeKey", defaultValue: "") { r in
@@ -657,13 +654,75 @@ class ConfigCatClientTests: XCTestCase {
             XCTAssertTrue(details.isDefaultValue)
             flagEvaluated.fulfill()
         }
-        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.lazyLoad(), logger: NoLogger(), httpEngine: engine, hooks: hooks)
+        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.lazyLoad(), logger: NoLogger(), httpEngine: engine, hooks: hooks).ensureStarted()
         let valueReturned = self.expectation(description: "default value returned")
         client.getValue(for: "fakeKey", defaultValue: "") { result in
             XCTAssertEqual("", result)
             valueReturned.fulfill()
         }
         wait(for: [valueReturned, flagEvaluated], timeout: 5)
+    }
+
+    func testFlagEvaluatedHookUnwrapsFlagValues() {
+        let hooks = Hooks()
+        let evaluated = expectation(description: "flag evaluated hooks")
+        evaluated.expectedFulfillmentCount = 9
+        hooks.addOnFlagEvaluated { details in
+            XCTAssertFalse(details.value is FlagValue)
+            switch details.key {
+            case "flag":
+                XCTAssertEqual(details.value as? Bool, true)
+                XCTAssertFalse(details.isDefaultValue)
+            case "missing":
+                XCTAssertEqual(details.value as? Int, 42)
+                XCTAssertTrue(details.isDefaultValue)
+            case "invalid":
+                XCTAssertEqual(details.value as? String, "fallback")
+                XCTAssertTrue(details.isDefaultValue)
+            case "empty":
+                XCTAssertEqual(details.value as? Double, 1.5)
+                XCTAssertTrue(details.isDefaultValue)
+            case "nil":
+                let mirror = Mirror(reflecting: details.value)
+                XCTAssertEqual(mirror.displayStyle, .optional)
+                XCTAssertTrue(mirror.children.isEmpty)
+                XCTAssertTrue(details.isDefaultValue)
+            default:
+                XCTFail("Unexpected key: \(details.key)")
+            }
+            evaluated.fulfill()
+        }
+
+        let source = TestDictionaryDataSource(source: ["flag": true, "invalid": NSObject()], behaviour: .localOnly)
+        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.manualPoll(), logger: NoLogger(), httpEngine: nil, hooks: hooks, flagOverrides: source).ensureStarted()
+        defer { client.close() }
+        let snapshot = client.snapshot()
+
+        XCTAssertEqual(snapshot.getValue(for: "flag", defaultValue: FlagValue.bool(false)), .bool(true))
+        XCTAssertEqual(snapshot.getValue(for: "flag", defaultValue: Optional<FlagValue>.none), .bool(true))
+        XCTAssertTrue(snapshot.getValue(for: "flag", defaultValue: false))
+        XCTAssertEqual(snapshot.getValueDetails(for: "missing", defaultValue: Optional<FlagValue>.some(.int(42))).value, .int(42))
+        XCTAssertEqual(snapshot.getValue(for: "invalid", defaultValue: FlagValue.string("fallback")), .string("fallback"))
+        XCTAssertNil(snapshot.getValue(for: "nil", defaultValue: Optional<FlagValue>.none))
+
+        let valueCompleted = expectation(description: "scalar value returned")
+        client.getValue(for: "flag", defaultValue: FlagValue.bool(false)) { value in
+            XCTAssertEqual(value, .bool(true))
+            valueCompleted.fulfill()
+        }
+
+        let bulkCompleted = expectation(description: "bulk values returned")
+        client.getAllValues { values in
+            XCTAssertEqual(values["flag"], .bool(true))
+            bulkCompleted.fulfill()
+        }
+
+        let emptySource = TestDictionaryDataSource(source: [:], behaviour: .localOnly)
+        let emptyClient = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.manualPoll(), logger: NoLogger(), httpEngine: nil, hooks: hooks, flagOverrides: emptySource).ensureStarted()
+        defer { emptyClient.close() }
+        XCTAssertEqual(emptyClient.snapshot().getValue(for: "empty", defaultValue: FlagValue.double(1.5)), .double(1.5))
+
+        wait(for: [evaluated, valueCompleted, bulkCompleted], timeout: 5)
     }
 
     func testSingleton() {
@@ -696,6 +755,104 @@ class ConfigCatClientTests: XCTestCase {
 
         XCTAssertEqual(client2, client3)
     }
+
+    func testMask() {
+        let cases = [
+            ("", ""),
+            ("abc123", "abc123"),
+            ("/abc123", "/abc123"),
+            ("abc/123", "*bc/123"),
+            ("abc123/", "*bc123/"),
+            ("configcat-sdk-1/TEST_KEY-0123456789012/1234567890123456789012", "***************/**********************/****************789012"),
+        ]
+        for (input, expected) in cases {
+            XCTAssertEqual(expected, Utils.mask(input))
+        }
+    }
+
+    func testExistingClientWarningMasksSdkKey() {
+        let sdkKey = "sdk-key-90123456789012/1234567890123456789012"
+        let logger = RecordingLogger()
+        let options = ConfigCatOptions()
+        options.pollingMode = PollingModes.manualPoll()
+        options.configCache = nil
+        options.logger = logger
+        let client = ConfigCatClient.get(sdkKey: sdkKey, options: options)
+        defer { client.close() }
+
+        let existing = ConfigCatClient.get(sdkKey: sdkKey, options: options)
+        XCTAssertTrue(client === existing)
+        XCTAssertEqual(
+            "WARNING [3000] There is an existing client instance for the specified SDK Key. No new client instance will be created and the specified configuration action is ignored. Returning the existing client instance. SDK Key: '\(String(repeating: "*", count: 22))/\(String(repeating: "*", count: 16))789012'.",
+            logger.logs.last
+        )
+    }
+
+    func testReadyHookCanGetRegisteredClient() {
+        for (mode, localOnly) in [(PollingModes.manualPoll(), false), (PollingModes.lazyLoad(), false), (PollingModes.manualPoll(), true)] {
+            let completed = expectation(description: "ready callback can get client")
+            DispatchQueue.global().async {
+                let sdkKey = randomSdkKey()
+                let options = ConfigCatOptions()
+                options.pollingMode = mode
+                options.configCache = nil
+                options.logger = NoLogger()
+                if localOnly {
+                    options.flagOverrides = LocalDictionaryDataSource(source: [:], behaviour: .localOnly)
+                }
+                let registered = Locked<ConfigCatClient?>(nil)
+                options.hooks.addOnReady(handler: { _ in
+                    registered.withLock { $0 = ConfigCatClient.get(sdkKey: sdkKey) }
+                })
+                let client = ConfigCatClient.get(sdkKey: sdkKey, options: options)
+                XCTAssertTrue(client === registered.withLock { $0 })
+                client.close()
+                completed.fulfill()
+            }
+            wait(for: [completed], timeout: 5)
+        }
+    }
+
+    func testCloseCompletionCanReenterClientRegistry() {
+        let engine = MockEngine(autoRespond: false)
+        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.manualPoll(), logger: NoLogger(), httpEngine: engine).ensureStarted()
+        let completed = expectation(description: "pending refresh completes during close")
+        completed.assertForOverFulfill = true
+        client.forceRefresh { _ in
+            let options = ConfigCatOptions()
+            options.pollingMode = PollingModes.manualPoll()
+            options.configCache = nil
+            options.logger = NoLogger()
+            let replacement = ConfigCatClient.get(sdkKey: randomSdkKey(), options: options)
+            replacement.close()
+            client.close()
+            ConfigCatClient.closeAll()
+            completed.fulfill()
+        }
+        XCTAssertEqual(1, engine.requests.count)
+        DispatchQueue.global().async { client.close() }
+        wait(for: [completed], timeout: 5)
+        engine.respond(Response(body: "", statusCode: 304))
+    }
+
+    func testConcurrentGetReturnsOneClient() {
+        let sdkKey = randomSdkKey()
+        let options = ConfigCatOptions()
+        options.pollingMode = PollingModes.manualPoll()
+        options.configCache = nil
+        options.logger = NoLogger()
+        let lock = NSLock()
+        var clients = [ConfigCatClient]()
+        DispatchQueue.concurrentPerform(iterations: 16) { _ in
+            let client = ConfigCatClient.get(sdkKey: sdkKey, options: options)
+            lock.lock()
+            clients.append(client)
+            lock.unlock()
+        }
+        XCTAssertEqual(clients.count, 16)
+        XCTAssertTrue(clients.allSatisfy { $0 === clients.first })
+        clients.first?.close()
+    }
     
     func testSdkKeyValidation() {
         let tests = [
@@ -720,17 +877,28 @@ class ConfigCatClientTests: XCTestCase {
         
         for test in tests {
             let logger = RecordingLogger()
+            let hooks = Hooks()
+            let expected = "ConfigCat SDK Key '\(Utils.mask(test.0))' is invalid."
+            let errorReported = test.2 ? nil : expectation(description: "invalid SDK key reported")
+            errorReported?.assertForOverFulfill = true
+            hooks.addOnError { error in
+                if let errorReported = errorReported {
+                    XCTAssertEqual(expected, error)
+                    errorReported.fulfill()
+                }
+            }
             let customUrl = test.1 ? "https://my-configcat-proxy" : ""
-            let client = ConfigCatClient(sdkKey: test.0, pollingMode: PollingModes.manualPoll(), logger: logger, httpEngine: nil, baseUrl: customUrl)
+            let client = ConfigCatClient(sdkKey: test.0, pollingMode: PollingModes.manualPoll(), logger: logger, httpEngine: nil, hooks: hooks, baseUrl: customUrl).ensureStarted()
             
             XCTAssertEqual(test.2, !client.isOffline)
-            if !test.2 {
-                XCTAssertEqual("ERROR [0] ConfigCat SDK Key '\(test.0)' is invalid.", logger.entries.last)
+            if let errorReported = errorReported {
+                XCTAssertEqual("ERROR [0] \(expected)", logger.logs.last)
+                wait(for: [errorReported], timeout: 5)
             }
         }
     }
 
     private func createClient(http: HttpEngine, offline: Bool = false) -> ConfigCatClient {
-        ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.manualPoll(), logger: NoLogger(), httpEngine: http, offline: offline)
+        ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.manualPoll(), logger: NoLogger(), httpEngine: http, offline: offline).ensureStarted()
     }
 }
