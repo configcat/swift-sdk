@@ -64,7 +64,7 @@ The following device platform versions are supported:
 
 ### 2. Go to the <a href="https://app.configcat.com/sdkkey" target="_blank">ConfigCat Dashboard</a> to get your _SDK Key_:
 
-![SDK-KEY](https://raw.githubusercontent.com/ConfigCat/swift-sdk/master/media/readme02-3.png "SDK-KEY")
+![SDK-KEY](https://raw.githubusercontent.com/ConfigCat/.github/master/media/dashboard-sdk-key.png "SDK-KEY")
 
 ### 3. Import the _ConfigCat_ module to your application
 
@@ -104,11 +104,11 @@ if isMyAwesomeFeatureEnabled {
 client.close();
 ```
 
-## Getting user specific setting values with Targeting
+## Getting user-specific setting values with targeting
 
-Using this feature, you will be able to get different setting values for different users in your application by passing a `User Object` to the `getValue()` function.
+This feature allows you to get different setting values for different users in your application by passing a [User Object](https://configcat.com/docs/targeting/user-object/) to the `getValue()` function.
 
-Read more about [Targeting here](https://configcat.com/docs/advanced/targeting/).
+Read more about targeting [here](https://configcat.com/docs/advanced/targeting/).
 
 ```swift
 let user = ConfigCatUser(identifier: "#USER-IDENTIFIER#")
@@ -121,13 +121,13 @@ client.getValue(for: "isMyAwesomeFeatureEnabled", defaultValue: false, user: use
 }
 ```
 
-## Sample/Demo app
+## Sample/demo app
 
 [Sample iOS app](https://github.com/configcat/swift-sdk/tree/master/samples/ios)
 
-## Polling Modes
+## Polling modes
 
-The ConfigCat SDK supports 3 different polling mechanisms to acquire the setting values from ConfigCat. After latest setting values are downloaded, they are stored in the internal cache then all requests are served from there. Read more about Polling Modes and how to use them at [ConfigCat Docs](https://configcat.com/docs/sdk-reference/ios/).
+The ConfigCat SDK supports 3 different polling strategies to fetch feature flags and settings from the ConfigCat CDN. Once the latest data is downloaded, it is stored in the cache, then the SDK uses the cached data to evaluate feature flags and settings. Read more about polling modes and how to use them at [ConfigCat Docs](https://configcat.com/docs/sdk-reference/ios/#polling-modes).
 
 ## Sensitive information handling
 
@@ -150,8 +150,8 @@ Contributions are welcome. For more info please read the [Contribution Guideline
 
 ConfigCat is a feature flag and configuration management service that lets you separate releases from deployments. You can turn your features ON/OFF using <a href="https://app.configcat.com" target="_blank">ConfigCat Dashboard</a> even after they are deployed. ConfigCat lets you target specific groups of users based on region, email or any other custom user attribute.
 
-ConfigCat is a <a href="https://configcat.com" target="_blank">hosted feature flag service</a>. Manage feature toggles across frontend, backend, mobile, desktop apps. <a href="https://configcat.com" target="_blank">Alternative to LaunchDarkly</a>. Management app + feature flag SDKs.
+ConfigCat is a <a href="https://configcat.com" target="_blank">hosted feature flag service</a>. Manage feature toggles across frontend, backend, mobile, desktop apps. <a href="https://configcat.com/launchdarkly-vs-configcat" target="_blank">Alternative to LaunchDarkly</a>. Management app + feature flag SDKs.
 
-- [Official ConfigCat SDKs for other platforms](https://github.com/configcat)
+- [Official ConfigCat SDKs for other platforms](https://github.com/configcat#-official-open-source-sdks)
 - [Documentation](https://configcat.com/docs)
 - [Blog](https://configcat.com/blog)
