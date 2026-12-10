@@ -1,6 +1,6 @@
 import Foundation
 
-class FlagEvaluator {
+final class FlagEvaluator: Sendable {
     private let log: InternalLogger
     private let evaluator: RolloutEvaluator
     private let hooks: Hooks
@@ -19,11 +19,11 @@ class FlagEvaluator {
     ) -> EvaluationDetails? {
         if of != String.self && of != String?.self && of != Int.self
             && of != Int?.self && of != Double.self && of != Double?.self
-            && of != Bool.self && of != Bool?.self && of != Any.self
-            && of != Any?.self
+            && of != Bool.self && of != Bool?.self && of != FlagValue.self
+            && of != FlagValue?.self && of != Any.self && of != Any?.self
         {
             let message =
-                "Only the following types are supported: String, Int, Double, Bool, and Any (both nullable and non-nullable)."
+                "Only the following types are supported: String, Int, Double, Bool, and FlagValue (both nullable and non-nullable)."
             log.error(eventId: 2022, message: message)
             let details = EvaluationDetails.fromError(
                 key: key,
@@ -47,7 +47,7 @@ class FlagEvaluator {
         defaultValue: Value,
         user: ConfigCatUser?
     ) -> TypedEvaluationDetails<Value> {
-        if result.settings.isEmpty {
+        if result.isEmpty {
             let message = String(
                 format:
                     "Config JSON is not present when evaluating setting '%@'. Returning the `defaultValue` parameter that you specified in your application: '%@'.",
@@ -106,7 +106,9 @@ class FlagEvaluator {
         )
         switch evaluationResult {
         case .success(let value, let variationId, let rule, let option):
-            guard let typedValue = value as? Value else {
+            let wantsFlagValue = Value.self == FlagValue.self || Value.self == FlagValue?.self
+            let candidate: Any = wantsFlagValue ? value : value.rawValue
+            guard let typedValue = candidate as? Value else {
                 let message =
                     "The type of a setting must match the type of the specified default value. Setting's type was \(setting.settingType.text) but the default value's type was \(Value.self). Please use a default value which corresponds to the setting type \(setting.settingType.text). Learn more: https://configcat.com/docs/sdk-reference/ios/#setting-type-mapping"
                 self.log.error(eventId: 2002, message: message)
@@ -169,7 +171,7 @@ class FlagEvaluator {
         user: ConfigCatUser?,
         fetchTime: Date,
         settings: [String: Setting]
-    ) -> EvaluationDetails? {
+    ) -> (value: FlagValue, details: EvaluationDetails)? {
         let evaluationResult = evaluator.evaluate(
             setting: setting,
             key: key,
@@ -181,7 +183,7 @@ class FlagEvaluator {
         case .success(let value, let variationId, let rule, let option):
             let details = EvaluationDetails(
                 key: key,
-                value: value,
+                value: value.rawValue,
                 variationId: variationId,
                 fetchTime: fetchTime,
                 user: user,
@@ -190,7 +192,7 @@ class FlagEvaluator {
                 matchedPercentageOption: option
             )
             hooks.invokeOnFlagEvaluated(details: details)
-            return details
+            return (value, details)
         case .error(let err):
             let message = "Failed to evaluate setting '\(key)' (\(err))"
             self.log.error(eventId: 1002, message: message)

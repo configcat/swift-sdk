@@ -1,22 +1,32 @@
 import Foundation
 
-class SettingsResult {
+final class SettingsResult: Sendable {
     let settings: [String: Setting]
     let fetchTime: Date
+    let isEmpty: Bool
 
-    init(settings: [String: Setting], fetchTime: Date) {
+    init(settings: [String: Setting], fetchTime: Date, isEmpty: Bool = false) {
         self.settings = settings
         self.fetchTime = fetchTime
+        self.isEmpty = isEmpty
     }
 
-    var isEmpty: Bool {
-        self === SettingsResult.empty
+    func withOverrides(_ overrides: [String: Setting], preferOverrides: Bool) -> SettingsResult {
+        if isEmpty && overrides.isEmpty {
+            return .empty
+        }
+        return SettingsResult(
+            settings: settings.merging(overrides) { current, overrideValue in
+                preferOverrides ? overrideValue : current
+            },
+            fetchTime: fetchTime
+        )
     }
 
-    static let empty = SettingsResult(settings: [:], fetchTime: .distantPast)
+    static var empty: SettingsResult { SettingsResult(settings: [:], fetchTime: .distantPast, isEmpty: true) }
 }
 
-class InMemoryResult {
+final class InMemoryResult: Sendable {
     let entry: ConfigEntry
     let cacheState: ClientCacheState
 
@@ -27,7 +37,7 @@ class InMemoryResult {
 }
 
 /// Specifies the possible evaluation error codes.
-@objc public enum RefreshErrorCode: Int {
+@objc public enum RefreshErrorCode: Int, Sendable {
     /** An unexpected error occurred during the refresh operation. */
     case unexpectedError = -1
     /** No error occurred (the refresh operation was successful). */
@@ -51,7 +61,7 @@ class InMemoryResult {
     case invalidHttpResponseContent = 1105
 }
 
-public final class RefreshResult: NSObject {
+public final class RefreshResult: NSObject, Sendable {
     @objc public let success: Bool
     @objc public let error: String?
     @objc public let errorCode: RefreshErrorCode
@@ -63,28 +73,33 @@ public final class RefreshResult: NSObject {
     }
 }
 
-enum FetchResult {
+enum FetchResult: Sendable {
     case success(ConfigEntry)
     case failure(String, RefreshErrorCode, ConfigEntry)
 }
 
-class ConfigService {
+final class ConfigService: Sendable {
+    private enum FetchDecision {
+        case closed(ConfigEntry)
+        case useCache(ConfigEntry)
+        case subscribed
+        case fetch(ConfigEntry)
+    }
+
+    private enum ConfigChangedState {
+        case unchanged
+        case changed(ConfigEntry)
+        case closed(ConfigEntry)
+    }
+
     private let snapshotBuilder: SnapshotBuilderProtocol
     private let log: InternalLogger
     private let fetcher: ConfigFetcher
-    private let mutex: Mutex = Mutex(recursive: true)
     private let cache: ConfigCache?
     private let pollingMode: PollingMode
     private let hooks: Hooks
     private let cacheKey: String
-    private var initialized: Bool = false
-    private var offline: Bool = false
-    private var closed: Bool = false
-    private var cachedEntry: ConfigEntry = .empty
-    private var completions: MutableQueue<(FetchResult) -> Void>?
-    private var fetchInProgress = false
-    private var pollTimer: DispatchSourceTimer? = nil
-    private var initTimer: DispatchSourceTimer? = nil
+    private let serviceState: Locked<ServiceState>
 
     init(
         snapshotBuilder: SnapshotBuilderProtocol, log: InternalLogger, fetcher: ConfigFetcher,
@@ -96,74 +111,89 @@ class ConfigService {
         self.cache = cache
         self.pollingMode = pollingMode
         self.hooks = hooks
-        self.offline = offline
+        self.serviceState = Locked(ServiceState(offline: offline))
         cacheKey = Utils.generateCacheKey(sdkKey: sdkKey)
+    }
 
+    func start() {
         if let autoPoll = pollingMode as? AutoPollingMode {
+            serviceState.withLock { state in
+                if state.closed || state.started { return }
 
-            startPoll(mode: autoPoll)
+                state.started = true
+                startPoll(interval: autoPoll.autoPollIntervalInSeconds, state: state)
 
-            // Waiting for the client initialization.
-            // After the maxInitWaitTimeInSeconds timeout the client will be initialized and while the config is not ready
-            // the default value will be returned.
-            initTimer = DispatchSource.makeTimerSource()
-            initTimer?.schedule(deadline: .now() + .seconds(autoPoll.maxInitWaitTimeInSeconds))
-            initTimer?.setEventHandler(handler: { [weak self] in
-                guard let this = self else {
-                    return
-                }
-                // Max wait time expired without result, notify subscribers with the cached config.
-                let entryAndCompletions = this.mutex.withLock { () -> (ConfigEntry, MutableQueue<(FetchResult) -> Void>?)? in
-                    guard !this.initialized && !this.closed else { return nil }
-                    this.initialized = true
-                    return (this.cachedEntry, this.takeAndClearCompletions())
-                }
-                if let (entry, pendingCompletions) = entryAndCompletions {
-                    this.log.warning(
-                        eventId: 4200,
-                        message: String(
-                            format:
-                                "`maxInitWaitTimeInSeconds` for the very first fetch reached (%ds). Returning cached config.",
-                            autoPoll.maxInitWaitTimeInSeconds))
-                    this.hooks.invokeOnReady(snapshotBuilder: this.snapshotBuilder, inMemoryResult: this.produceInMemoryResult(entry: entry))
-                    this.callCompletions(pendingCompletions, result: .success(entry))
-                }
-            })
-            initTimer?.resume()
-        } else {
-            // Sync up with cache before reporting ready state
-            cachedEntry = readCache()
-            setInitializedAndReportReady(entry: cachedEntry)
-            if !cachedEntry.isEmpty {
-                reportConfigChanged(entry: cachedEntry)
+                // Waiting for the client initialization.
+                // After the maxInitWaitTimeInSeconds timeout the client will be initialized and while the config is not ready
+                // the default value will be returned.
+                state.startInitTimer(interval: autoPoll.maxInitWaitTimeInSeconds, handler: { [weak self] in
+                    guard let this = self else {
+                        return
+                    }
+                    // Max wait time expired without result, notify subscribers with the cached config.
+                    let ready = this.serviceState.withLock { (state) -> (InMemoryResult, [@Sendable (ConfigCatClientSnapshot) -> Void], MutableQueue<@Sendable (FetchResult) -> Void>?, [@Sendable (ClientCacheState) -> ()])? in
+                        guard !state.initialized && !state.closed else { return nil }
+                        state.initialized = true
+                        let result = this.produceInMemoryResult(entry: state.cachedEntry)
+                        state.readyState = result.cacheState
+                        let readyCallbacks = this.hooks.snapshotReadyCallbacks()
+                        return (result, readyCallbacks, state.takeAndClearCompletions(), state.takeAndClearReadyWaiters())
+                    }
+                    if let (result, readyCallbacks, pendingCompletions, readyWaiters) = ready {
+                        this.unblockReadyWaiters(waiters: readyWaiters, cacheState: result.cacheState)
+                        this.log.warning(
+                            eventId: 4200,
+                            message: String(
+                                format:
+                                    "`maxInitWaitTimeInSeconds` for the very first fetch reached (%ds). Returning cached config.",
+                                autoPoll.maxInitWaitTimeInSeconds))
+                        this.hooks.invokeReadyCallbacks(callbacks: readyCallbacks, snapshotBuilder: this.snapshotBuilder, inMemoryResult: result)
+                        this.callCompletions(pendingCompletions, result: .success(result.entry))
+                    }
+                })
             }
-            
+        } else {
+            let shouldSync = serviceState.withLock { state in
+                if state.closed || state.started { return false }
+                state.started = true
+                return true
+            }
+            if shouldSync {
+                fetchIfOlder(threshold: Date.distantPast, preferCache: true) { _ in }
+            }
         }
     }
 
     func close() {
-        let entryAndCompletions = mutex.withLock { () -> (ConfigEntry, MutableQueue<(FetchResult) -> Void>?)? in
-            guard !closed else {
+        let entryAndCompletions = serviceState.withLock { (state) -> (ConfigEntry, ClientCacheState, MutableQueue<@Sendable (FetchResult) -> Void>?, [@Sendable (ClientCacheState) -> ()])? in
+            guard !state.closed else {
                 return nil
             }
-            closed = true
-            pollTimer?.cancel()
-            initTimer?.cancel()
-            return (cachedEntry, takeAndClearCompletions())
+            state.closed = true
+            let readyState = state.readyState ?? ConfigService.determineReadyState(entry: state.cachedEntry, pollingMode: pollingMode)
+            if state.readyState == nil {
+                state.readyState = readyState
+            }
+            state.closePollTimer()
+            state.closeInitTimer()
+            return (state.cachedEntry, readyState, state.takeAndClearCompletions(), state.takeAndClearReadyWaiters())
         }
-        if let (entry, pendingCompletions) = entryAndCompletions {
+        if let (entry, readyState, pendingCompletions, readyWaiters) = entryAndCompletions {
+            unblockReadyWaiters(waiters: readyWaiters, cacheState: readyState)
             callCompletions(pendingCompletions, result: .success(entry))
         }
     }
 
-    func settings(completion: @escaping (SettingsResult) -> Void) {
+    func settings(completion: @escaping @Sendable (SettingsResult) -> Void) {
         var threshold = Date.distantPast
         var preferCache = isInitialized
         if let lazyMode = pollingMode as? LazyLoadingMode {
-            threshold = Date().subtract(seconds: lazyMode.cacheRefreshIntervalInSeconds)!
+            threshold = Date().addingTimeInterval(-TimeInterval(lazyMode.cacheRefreshIntervalInSeconds))
             preferCache = false
         } else if let autoPoll = pollingMode as? AutoPollingMode, !isInitialized {
-            threshold = Date().subtract(seconds: autoPoll.autoPollIntervalInSeconds)!
+            threshold = Date().addingTimeInterval(-TimeInterval(autoPoll.autoPollIntervalInSeconds))
+        } else if pollingMode is ManualPollingMode {
+            preferCache = true
         }
 
         fetchIfOlder(threshold: threshold, preferCache: preferCache) { result in
@@ -184,7 +214,7 @@ class ConfigService {
         }
     }
 
-    func refresh(completion: @escaping (RefreshResult) -> Void) {
+    func refresh(completion: @escaping @Sendable (RefreshResult) -> Void) {
         if isOffline && cache == nil {
             let offlineWarning = "Client is in offline mode, it cannot initiate HTTP calls."
             log.warning(eventId: 3200, message: offlineWarning)
@@ -203,15 +233,17 @@ class ConfigService {
     }
 
     func setOnline() {
-        let stateChanged = mutex.withLock {
-            if closed || !offline {
+        let stateChanged = serviceState.withLock { state in
+            if state.closed || !state.offline {
                 return false
             }
-            offline = false
-            pollTimer?.cancel()
-            pollTimer = nil
+            state.offline = false
+            if !state.started {
+                return true
+            }
+            state.closePollTimer()
             if let autoPoll = pollingMode as? AutoPollingMode {
-                startPoll(mode: autoPoll)
+                startPoll(interval: autoPoll.autoPollIntervalInSeconds, state: state)
             }
             return true
         }
@@ -221,11 +253,11 @@ class ConfigService {
     }
 
     func setOffline() {
-        let stateChanged = mutex.withLock {
-            if closed || offline {
+        let stateChanged = serviceState.withLock { state in
+            if state.closed || state.offline {
                 return false
             }
-            offline = true
+            state.offline = true
             return true
         }
         if stateChanged {
@@ -233,133 +265,149 @@ class ConfigService {
         }
     }
 
+    func waitForReady(handler: @escaping @Sendable (ClientCacheState) -> ()) {
+        let state: ClientCacheState? = serviceState.withLock { state in
+            if state.initialized || state.closed {
+                return state.readyState
+            }
+            state.readyWaiters.append(handler)
+            return nil
+        }
+        if let state = state {
+            handler(state)
+        }
+    }
+
     var isOffline: Bool {
-        return mutex.withLock {
-            offline
+        return serviceState.withLock { state in
+            state.offline
         }
     }
 
     var inMemory: InMemoryResult {
-        return mutex.withLock {
-            return produceInMemoryResult(entry: cachedEntry)
+        return serviceState.withLock { state in
+            return produceInMemoryResult(entry: state.cachedEntry)
         }  
     }
 
     private var isInitialized: Bool {
-        return mutex.withLock {
-            initialized
+        return serviceState.withLock { state in
+            state.initialized
         }
     }
 
     private func fetchIfOlder(
-        threshold: Date, preferCache: Bool = false, completion: @escaping (FetchResult) -> Void
+        threshold: Date, preferCache: Bool = false, completion: @escaping @Sendable (FetchResult) -> Void
     ) {
         let entry = readCache()
-        var configChanged = false
-        var expired = false
-        var clientOffline = false
-        let currentEntry = mutex.withLock {
-            if !entry.isEmpty, entry != cachedEntry, entry.fetchTime > cachedEntry.fetchTime {
-                cachedEntry = entry
-                configChanged = true
+        let changedState: ConfigChangedState = serviceState.withLock { state in
+            if state.closed {
+                return .closed(state.cachedEntry)
             }
-            expired = cachedEntry.fetchTime <= threshold
-            clientOffline = offline
-            return cachedEntry
+            if !entry.isEmpty, entry != state.cachedEntry, state.cachedEntry.isEmpty || entry.fetchTime > state.cachedEntry.fetchTime {
+                state.cachedEntry = entry
+                return .changed(state.cachedEntry)
+            }
+            return .unchanged
         }
 
-        if configChanged {
-            reportConfigChanged(entry: currentEntry)
-        }
-
-        if !expired || clientOffline || preferCache {
-            setInitializedAndReportReady(entry: currentEntry)
-            completion(.success(currentEntry))
+        switch changedState {
+        case .closed(let entry):
+            completion(.success(entry))
             return
+        case .changed(let entry):
+            reportConfigChanged(entry: entry)
+        case .unchanged:
+            break
         }
 
-        if shouldInitiateFetchOrSubscribeCompletion(completion: completion) {
-            fetcher.fetch(eTag: currentEntry.eTag) { response in
+        let decision: FetchDecision = serviceState.withLock { state in
+            if state.closed {
+                return .closed(state.cachedEntry)
+            }
+            if preferCache || state.offline || state.cachedEntry.fetchTime > threshold {
+                return .useCache(state.cachedEntry)
+            }
+            if state.completions == nil {
+                state.completions = MutableQueue()
+            }
+            state.completions?.enqueue(item: completion)
+            guard !state.fetchInProgress else { return .subscribed }
+            state.fetchInProgress = true
+            return .fetch(state.cachedEntry)
+        }
+
+        switch decision {
+        case .closed(let entry):
+            completion(.success(entry))
+        case .useCache(let entry):
+            setInitializedAndReportReady(entry: entry)
+            completion(.success(entry))
+        case .subscribed:
+            break
+        case .fetch(let entry):
+            let etag = entry.isEmpty ? "" : entry.eTag
+            fetcher.fetch(eTag: etag) { response in
                 self.processResponse(response: response)
             }
         }
     }
 
-    private func shouldInitiateFetchOrSubscribeCompletion(
-        completion: @escaping (FetchResult) -> Void
-    ) -> Bool {
-        var closedEntry: ConfigEntry?
-        let shouldInitiate = mutex.withLock {
-            guard !closed else {
-                closedEntry = cachedEntry
-                return false
-            }
-            if completions == nil {
-                completions = MutableQueue()
-            }
-            completions?.enqueue(item: completion)
-            guard !fetchInProgress else { return false }
-            fetchInProgress = true
-            return true
-        }
-        if let entry = closedEntry {
-            completion(.success(entry))
-        }
-        return shouldInitiate
-    }
-
     private func processResponse(response: FetchResponse) {
         var completionResult: FetchResult?
-        var pendingCompletions: MutableQueue<(FetchResult) -> Void>?
+        var pendingCompletions: MutableQueue<@Sendable (FetchResult) -> Void>?
         var configChanged = false
         var writeEntryToCache = true
-        let currentEntry: ConfigEntry = mutex.withLock {
+        let currentEntry: ConfigEntry? = serviceState.withLock { state in
+            guard !state.closed else { return nil }
+
             switch response {
             case .fetched(let entry):
-                cachedEntry = entry
+                state.cachedEntry = entry
                 configChanged = true
                 completionResult = .success(entry)
             case .notModified:
-                cachedEntry = cachedEntry.withFetchTime(time: Date())
-                completionResult = .success(cachedEntry)
+                state.cachedEntry = state.cachedEntry.withFetchTime(time: Date())
+                completionResult = .success(state.cachedEntry)
             case .failure(let error, let errorCode, let isTransient):
-                if !isTransient && !cachedEntry.isEmpty {
-                    cachedEntry = cachedEntry.withFetchTime(time: Date())
+                if !isTransient && !state.cachedEntry.isEmpty {
+                    state.cachedEntry = state.cachedEntry.withFetchTime(time: Date())
                 } else {
                     writeEntryToCache = false
                 }
-                completionResult = .failure(error, errorCode, cachedEntry)
+                completionResult = .failure(error, errorCode, state.cachedEntry)
                 
             }
-            fetchInProgress = false
-            pendingCompletions = takeAndClearCompletions()
-            return cachedEntry
+            state.fetchInProgress = false
+            pendingCompletions = state.takeAndClearCompletions()
+            return state.cachedEntry
         }
-        if writeEntryToCache {
-            writeCache(entry: currentEntry)
-        }
-        setInitializedAndReportReady(entry: currentEntry)
-        if configChanged {
-            reportConfigChanged(entry: currentEntry)
-        }
-        if let result = completionResult {
-            callCompletions(pendingCompletions, result: result)
+        if let entry = currentEntry {
+            if writeEntryToCache {
+                writeCache(entry: entry)
+            }
+            setInitializedAndReportReady(entry: entry)
+            if configChanged {
+                reportConfigChanged(entry: entry)
+            }
+            if let result = completionResult {
+                callCompletions(pendingCompletions, result: result)
+            }
         }
     }
 
     private func setInitializedAndReportReady(entry: ConfigEntry) {
-        if testAndSetInitialized() {
-            hooks.invokeOnReady(snapshotBuilder: snapshotBuilder, inMemoryResult: produceInMemoryResult(entry: entry))
+        let ready = serviceState.withLock { (state) -> (InMemoryResult, [@Sendable (ConfigCatClientSnapshot) -> ()], [@Sendable (ClientCacheState) -> ()])? in
+            guard !state.initialized && !state.closed else { return nil }
+            state.initialized = true
+            let result = produceInMemoryResult(entry: entry)
+            state.readyState = result.cacheState
+            let readyCallbacks = hooks.snapshotReadyCallbacks()
+            return (result, readyCallbacks, state.takeAndClearReadyWaiters())
         }
-    }
-
-    private func testAndSetInitialized() -> Bool {
-        mutex.withLock {
-            guard !initialized else {
-                return false
-            }
-            initialized = true
-            return true
+        if let (result, readyCallbacks, readyWaiters) = ready {
+            unblockReadyWaiters(waiters: readyWaiters, cacheState: result.cacheState)
+            hooks.invokeReadyCallbacks(callbacks: readyCallbacks, snapshotBuilder: snapshotBuilder, inMemoryResult: result)
         }
     }
 
@@ -367,13 +415,7 @@ class ConfigService {
         hooks.invokeOnConfigChanged(snapshotBuilder: snapshotBuilder, inMemoryResult: produceInMemoryResult(entry: entry))
     }
 
-    private func takeAndClearCompletions() -> MutableQueue<(FetchResult) -> Void>? {
-        let pending = completions
-        completions = nil
-        return pending
-    }
-
-    private func callCompletions(_ pending: MutableQueue<(FetchResult) -> Void>?, result: FetchResult) {
+    private func callCompletions(_ pending: MutableQueue<@Sendable (FetchResult) -> Void>?, result: FetchResult) {
         if let completions = pending {
             while !completions.isEmpty {
                 guard let current = completions.dequeue() else {
@@ -384,20 +426,23 @@ class ConfigService {
         }
     }
 
-    private func startPoll(mode: AutoPollingMode) {
-        pollTimer = DispatchSource.makeTimerSource()
-        pollTimer?.schedule(deadline: .now(), repeating: .seconds(mode.autoPollIntervalInSeconds))
-        let ageThreshold = Int(Double(mode.autoPollIntervalInSeconds) * 0.8)
-        pollTimer?.setEventHandler(handler: { [weak self] in
+    private func unblockReadyWaiters(waiters: [@Sendable (ClientCacheState) -> ()], cacheState: ClientCacheState) {
+        for waiter in waiters {
+            waiter(cacheState)
+        }
+    }
+
+    private func startPoll(interval: Int, state: ServiceState) {
+        let ageThreshold = Int(Double(interval) * 0.8)
+        state.startPoll(interval: interval, handler: { [weak self] in
             guard let this = self else {
                 return
             }
             this.log.debug(message: "Polling for config.json changes.")
-            this.fetchIfOlder(threshold: Date().subtract(seconds: ageThreshold)!) { _ in
+            this.fetchIfOlder(threshold: Date().addingTimeInterval(-TimeInterval(ageThreshold))) { _ in
                 // we don't have to do anything with the result in the timer ticks.
             }
         })
-        pollTimer?.resume()
     }
 
     private func writeCache(entry: ConfigEntry) {
@@ -419,12 +464,10 @@ class ConfigService {
         guard let cache = cache else {
             return .empty
         }
-        let entryAtReadStart = mutex.withLock {
-            cachedEntry
-        }
+        let entryStringAtReadStart = serviceState.withLock { $0.cachedEntry.cacheString }
         do {
             let json = try cache.read(for: cacheKey)
-            if json.isEmpty || json == entryAtReadStart.cacheString {
+            if json.isEmpty || json == entryStringAtReadStart {
                 return .empty
             }
             let cached = ConfigEntry.fromCached(cached: json)
@@ -450,10 +493,10 @@ class ConfigService {
     }
 
     private func produceInMemoryResult(entry: ConfigEntry) -> InMemoryResult {
-        return InMemoryResult(entry: entry, cacheState: determineReadyState(entry: entry))
+        return InMemoryResult(entry: entry, cacheState: ConfigService.determineReadyState(entry: entry, pollingMode: pollingMode))
     }
 
-    private func determineReadyState(entry: ConfigEntry) -> ClientCacheState {
+    private static func determineReadyState(entry: ConfigEntry, pollingMode: PollingMode) -> ClientCacheState {
         if entry.isEmpty {
             return .noFlagData
         }
@@ -472,5 +515,60 @@ class ConfigService {
         }
 
         return .hasUpToDateFlagData
+    }
+
+    /// This class is only used inside Locked, ConfigService can't modify it without holding a lock.
+    private final class ServiceState: @unchecked Sendable {
+        var started: Bool = false
+        var initialized: Bool = false
+        var offline: Bool = false
+        var closed: Bool = false
+        var cachedEntry: ConfigEntry = .empty
+        var completions: MutableQueue<@Sendable (FetchResult) -> Void>?
+        var readyWaiters: [@Sendable (ClientCacheState) -> ()] = []
+        var readyState: ClientCacheState?
+        var fetchInProgress = false
+        private var pollTimer: DispatchSourceTimer? = nil
+        private var initTimer: DispatchSourceTimer? = nil
+
+        init(offline: Bool) {
+            self.offline = offline
+        }
+
+        func takeAndClearCompletions() -> MutableQueue<@Sendable (FetchResult) -> Void>? {
+            let pending = completions
+            completions = nil
+            return pending
+        }
+
+        func takeAndClearReadyWaiters() -> [@Sendable (ClientCacheState) -> ()] {
+            let waiters = readyWaiters
+            readyWaiters = []
+            return waiters
+        }
+
+        func startPoll(interval: Int, handler: @escaping () -> Void) {
+            pollTimer = DispatchSource.makeTimerSource()
+            pollTimer?.schedule(deadline: .now(), repeating: .seconds(interval))
+            pollTimer?.setEventHandler(handler: handler)
+            pollTimer?.resume()
+        }
+
+        func closePollTimer() {
+            pollTimer?.cancel()
+            pollTimer = nil
+        }
+
+        func startInitTimer(interval: Int, handler: @escaping () -> Void) {
+            initTimer = DispatchSource.makeTimerSource()
+            initTimer?.schedule(deadline: .now() + .seconds(interval))
+            initTimer?.setEventHandler(handler: handler)
+            initTimer?.resume()
+        }
+        
+        func closeInitTimer() {
+            initTimer?.cancel()
+            initTimer = nil
+        }
     }
 }

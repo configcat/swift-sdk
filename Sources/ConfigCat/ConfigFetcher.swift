@@ -1,6 +1,6 @@
 import Foundation
 
-enum FetchResponse: Equatable {
+enum FetchResponse: Equatable, Sendable {
     case fetched(ConfigEntry)
     case notModified
     case failure(message: String, errorCode: RefreshErrorCode, isTransient: Bool)
@@ -26,30 +26,29 @@ func ==(lhs: FetchResponse, rhs: FetchResponse) -> Bool {
     }
 }
 
-protocol HttpEngine {
-    func get(request: URLRequest, completion: @escaping (Data?, URLResponse?, Error?) -> Void)
+protocol HttpEngine: Sendable {
+    func get(request: URLRequest, completion: @escaping @Sendable (Data?, URLResponse?, Error?) -> Void)
 }
 
-class URLSessionEngine: HttpEngine {
+final class URLSessionEngine: HttpEngine {
     fileprivate let session: URLSession
 
     init(session: URLSession) {
         self.session = session
     }
 
-    func get(request: URLRequest, completion: @escaping (Data?, URLResponse?, Error?) -> Void) {
+    func get(request: URLRequest, completion: @escaping @Sendable (Data?, URLResponse?, Error?) -> Void) {
         session.dataTask(with: request, completionHandler: completion).resume()
     }
 }
 
-class ConfigFetcher: NSObject {
+final class ConfigFetcher: NSObject, Sendable {
     private let log: InternalLogger
     private let httpEngine: HttpEngine
-    private var baseUrl: String
+    private let baseUrl: Locked<String>
     private let mode: String
     private let sdkKey: String
     private let urlIsCustom: Bool
-    private let mutex: Mutex = Mutex()
 
     init(httpEngine: HttpEngine, logger: InternalLogger, sdkKey: String, mode: String,
          dataGovernance: DataGovernance, baseUrl: String = "") {
@@ -57,22 +56,20 @@ class ConfigFetcher: NSObject {
         self.httpEngine = httpEngine
         self.sdkKey = sdkKey
         urlIsCustom = !baseUrl.isEmpty
-        self.baseUrl = baseUrl.isEmpty
+        self.baseUrl = Locked(baseUrl.isEmpty
                 ? dataGovernance == DataGovernance.euOnly
                 ? Constants.euOnlyBaseUrl
                 : Constants.globalBaseUrl
-                : baseUrl
+                : baseUrl)
         self.mode = mode
     }
 
-    func fetch(eTag: String, completion: @escaping (FetchResponse) -> Void) {
+    func fetch(eTag: String, completion: @escaping @Sendable (FetchResponse) -> Void) {
         executeFetch(eTag: eTag, executionCount: 2, completion: completion)
     }
 
-    private func executeFetch(eTag: String, executionCount: Int, completion: @escaping (FetchResponse) -> Void) {
-        let url = self.mutex.withLock {
-            self.baseUrl
-        }
+    private func executeFetch(eTag: String, executionCount: Int, completion: @escaping @Sendable (FetchResponse) -> Void) {
+        let url = self.baseUrl.withLock { $0 }
         sendFetchRequest(url: url, eTag: eTag, completion: { response in
             guard case .fetched(let entry) = response else {
                 completion(response)
@@ -88,9 +85,7 @@ class ConfigFetcher: NSObject {
                 completion(response)
                 return
             }
-            self.mutex.withLock {
-                self.baseUrl = newUrl
-            }
+            self.baseUrl.withLock { $0 = newUrl }
             if redirect == .noRedirect {
                 completion(response)
                 return
@@ -108,8 +103,13 @@ class ConfigFetcher: NSObject {
         })
     }
 
-    private func sendFetchRequest(url: String, eTag: String, completion: @escaping (FetchResponse) -> Void) {
-        let request = getRequest(url: url, eTag: eTag)
+    private func sendFetchRequest(url: String, eTag: String, completion: @escaping @Sendable (FetchResponse) -> Void) {
+        guard let request = getRequest(url: url, eTag: eTag) else {
+            let message = "Unexpected error occurred while trying to fetch config JSON. The configuration URL is invalid."
+            self.log.error(eventId: 1103, message: message)
+            completion(.failure(message: message, errorCode: .httpRequestFailure, isTransient: true))
+            return
+        }
         httpEngine.get(request: request) { (data, resp, error) in
             if let error = error {
                 if error._code == NSURLErrorTimedOut {
@@ -123,11 +123,16 @@ class ConfigFetcher: NSObject {
                     completion(.failure(message: message, errorCode: .httpRequestFailure, isTransient: true))
                 }
             } else {
-                let response = resp as! HTTPURLResponse
-                if response.statusCode == 200, let data = data {
+                guard let response = resp as? HTTPURLResponse else {
+                    let message = "Unexpected error occurred while trying to fetch config JSON. The network request did not return an HTTP response."
+                    self.log.error(eventId: 1103, message: message)
+                    completion(.failure(message: message, errorCode: .httpRequestFailure, isTransient: true))
+                    return
+                }
+                if response.statusCode == 200 {
                     self.log.debug(message: "Fetch was successful: new config fetched")
                     let etag = response.allHeaderFields["Etag"] as? String ?? ""
-                    let jsonString = String(data: data, encoding: .utf8) ?? ""
+                    let jsonString = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
                     let result = ConfigEntry.fromConfigJson(json: jsonString, eTag: etag, fetchTime: Date())
                     switch result {
                     case .success(let entry):
@@ -142,8 +147,9 @@ class ConfigFetcher: NSObject {
                     self.log.debug(message: "Fetch was successful: not modified")
                     completion(.notModified)
                 } else if response.statusCode == 404 || response.statusCode == 403 {
-                    let message = String(format: "Your SDK Key seems to be wrong. You can find the valid SDK Key at https://app.configcat.com/sdkkey. "
+                    let message = String(format: "Your SDK Key seems to be wrong: '%@'. You can find the valid SDK Key at https://app.configcat.com/sdkkey. "
                         + "Status code: %@",
+                        Utils.mask(self.sdkKey),
                         String(response.statusCode))
                     self.log.error(eventId: 1100, message: message)
                     completion(.failure(message: message, errorCode: .invalidSdkKey, isTransient: false))
@@ -157,8 +163,11 @@ class ConfigFetcher: NSObject {
         }
     }
 
-    private func getRequest(url: String, eTag: String) -> URLRequest {
-        var request = URLRequest(url: URL(string: url + "/configuration-files/" + sdkKey + "/" + Constants.configJsonName)!)
+    private func getRequest(url: String, eTag: String) -> URLRequest? {
+        guard let requestUrl = URL(string: url + "/configuration-files/" + sdkKey + "/" + Constants.configJsonName) else {
+            return nil
+        }
+        var request = URLRequest(url: requestUrl)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.addValue("ConfigCat-Swift/" + mode + "-" + Constants.version, forHTTPHeaderField: "X-ConfigCat-UserAgent")
         if !eTag.isEmpty {

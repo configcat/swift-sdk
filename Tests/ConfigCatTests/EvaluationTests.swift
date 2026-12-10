@@ -9,8 +9,145 @@ class EvaluationTests: XCTestCase {
         return Bundle(for: type(of: self))
         #endif
     }()
+
+    func testFlagValueFromAnyPreservesNumericTypes() throws {
+        let json = #"[true, false, 0, 1, -1, 0.0, 1.0, 1.5, "text", null]"#
+        let values = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [Any])
+        let expected: [FlagValue?] = [
+            .bool(true), .bool(false), .int(0), .int(1), .int(-1),
+            .double(0), .double(1), .double(1.5), .string("text"), nil
+        ]
+        XCTAssertEqual(values.map { FlagValue.fromRaw(value: $0) }, expected)
+        XCTAssertEqual(FlagValue.fromRaw(value: true), .bool(true))
+        XCTAssertEqual(FlagValue.fromRaw(value: 1), .int(1))
+        XCTAssertEqual(FlagValue.fromRaw(value: 1.0), .double(1))
+        XCTAssertNil(FlagValue.fromRaw(value: NSNumber(value: UInt64.max)))
+    }
     
     #if compiler(>=5.5) && canImport(_Concurrency)
+    @available(macOS 10.15, iOS 13, tvOS 13, watchOS 6, *)
+    func testUserSnapshotsUnsupportedAttributesWithoutChangingComparators() async {
+        final class MutableValue: CustomStringConvertible {
+            var description = "1"
+        }
+
+        let value = MutableValue()
+        let user = ConfigCatUser(identifier: "id", custom: ["Custom1": value])
+        value.description = "2"
+        let snapshot = await Task.detached {
+            user.attribute(for: "Custom1") as? String
+        }.value
+        XCTAssertEqual("1", snapshot)
+
+        let json = #"""
+        {"f":{
+          "text":{"t":0,"v":{"b":false},"r":[{"c":[{"u":{"a":"Custom1","c":28,"s":"1"}}],"s":{"v":{"b":true}}}]},
+          "number":{"t":0,"v":{"b":false},"r":[{"c":[{"u":{"a":"Custom1","c":10,"d":1}}],"s":{"v":{"b":true}}}]}
+        }}
+        """#
+        let engine = MockEngine()
+        engine.enqueueResponse(response: Response(body: json, statusCode: 200))
+        let logger = RecordingLogger()
+        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.manualPoll(), logger: logger, httpEngine: engine).ensureStarted()
+        await client.forceRefresh()
+
+        let textResult = await client.getValue(for: "text", defaultValue: false, user: user)
+        let numberResult = await client.getValue(for: "number", defaultValue: false, user: user)
+        XCTAssertTrue(textResult)
+        XCTAssertFalse(numberResult)
+        XCTAssertTrue(logger.logs.contains { $0.contains("'1' is not a valid decimal number") })
+    }
+
+    func testUserPreservesSupportedAttributeTypes() {
+        let mutableString = NSMutableString(string: "original")
+        let mutableArray = NSMutableArray(array: ["original"])
+        let user = ConfigCatUser(identifier: "id", custom: [
+            "integer": Int8(7),
+            "unsigned": UInt64.max,
+            "float": Float(1.25),
+            "date": Date(timeIntervalSince1970: 42),
+            "array": ["a", "b"],
+            "number": NSNumber(value: true),
+            "decimal": NSDecimalNumber(string: "123.456"),
+            "mutableString": mutableString,
+            "mutableArray": mutableArray
+        ])
+        mutableString.setString("changed")
+        mutableArray[0] = "changed"
+
+        XCTAssertEqual(user.attribute(for: "integer") as? Int8, 7)
+        XCTAssertEqual(user.attribute(for: "unsigned") as? UInt64, UInt64.max)
+        XCTAssertEqual(user.attribute(for: "float") as? Float, 1.25)
+        XCTAssertEqual(user.attribute(for: "date") as? Date, Date(timeIntervalSince1970: 42))
+        XCTAssertEqual(user.attribute(for: "array") as? [String], ["a", "b"])
+        XCTAssertEqual(user.attribute(for: "number") as? NSNumber, NSNumber(value: true))
+        XCTAssertEqual(user.attribute(for: "decimal") as? NSDecimalNumber, NSDecimalNumber(string: "123.456"))
+        XCTAssertEqual(user.attribute(for: "mutableString") as? String, "original")
+        XCTAssertEqual(user.attribute(for: "mutableArray") as? [String], ["original"])
+    }
+
+    func testUserAttributeConversions() {
+        let numbers: [(Any, String, Double)] = [
+            (Int(-42), "-42", -42),
+            (Int8(-8), "-8", -8),
+            (Int16(-16), "-16", -16),
+            (Int32(-32), "-32", -32),
+            (Int64.min, "\(Int64.min)", Double(Int64.min)),
+            (UInt(42), "42", 42),
+            (UInt8(8), "8", 8),
+            (UInt16(16), "16", 16),
+            (UInt32(32), "32", 32),
+            (UInt64.max, "\(UInt64.max)", Double(UInt64.max)),
+            (Float(1.25), "1.25", 1.25),
+            (Double(2.5), "2.5", 2.5),
+            (NSNumber(value: true), "1", 1),
+            (NSNumber(value: 0.1), "0.1", 0.1),
+        ]
+        for (value, text, number) in numbers {
+            let attribute = UserAttribute(value)
+            XCTAssertEqual(attribute.asString().0, text)
+            XCTAssertTrue(attribute.asString().1)
+            XCTAssertEqual(attribute.asDouble(), number)
+        }
+
+        XCTAssertEqual(UserAttribute(Float.infinity).asString().0, "Infinity")
+        XCTAssertEqual(UserAttribute(-Double.infinity).asString().0, "-Infinity")
+        XCTAssertEqual(UserAttribute(Double.nan).asString().0, "NaN")
+        XCTAssertTrue(UserAttribute("NaN").asDouble()?.isNaN == true)
+        XCTAssertEqual(UserAttribute(" 2,5 ").asDouble(), 2.5)
+        XCTAssertEqual(UserAttribute(Date(timeIntervalSince1970: 42)).asDateDouble(), 42)
+        XCTAssertNotNil(UserAttribute("1.2.3").asSemver())
+        XCTAssertEqual(UserAttribute(#"["a","b"]"#).asSlice(), ["a", "b"])
+        XCTAssertNil(UserAttribute(true).asDouble())
+    }
+
+    func testInvalidSettingValueSnapshotsDiagnostic() {
+        final class MutableValue: CustomStringConvertible {
+            var description = "original"
+        }
+        let value = MutableValue()
+        let setting = SettingValue.fromAnyValue(value: value)
+        value.description = "changed"
+
+        guard case .error(let error) = setting.toCheckedValue(settingType: .unknown) else {
+            return XCTFail("Expected an invalid setting error")
+        }
+        XCTAssertTrue(error.contains("Setting value 'original' is of an unsupported type (MutableValue"))
+    }
+
+    func testSegmentConditionsResolveDuringParsing() {
+        let json: [String: Any] = [
+            "s": [["n": "segment", "r": []]],
+            "f": ["key": ["t": 0, "v": ["b": false], "r": [
+                ["c": [["s": ["s": 0, "c": 0]]], "s": ["v": ["b": true]]],
+                ["c": [["s": ["s": -1, "c": 0]]], "s": ["v": ["b": true]]],
+            ]]]
+        ]
+        let rules = Config.fromJson(json: json).settings["key"]?.targetingRules
+        XCTAssertEqual(rules?[0].conditions[0].segmentCondition?.segment?.name, "segment")
+        XCTAssertNil(rules?[1].conditions[0].segmentCondition?.segment)
+    }
+
     @available(macOS 10.15, iOS 13, tvOS 13, watchOS 6, *)
     func testPrerequisiteCircularDependencies() async {
         let tests = [
@@ -29,10 +166,10 @@ class EvaluationTests: XCTestCase {
         
         for test in tests {
             let logger = RecordingLogger()
-            let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.autoPoll(), logger: logger, httpEngine: engine)
+            let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.autoPoll(), logger: logger, httpEngine: engine).ensureStarted()
             let _ = await client.getValue(for: test.0, defaultValue: "")
             
-            XCTAssertTrue(logger.entries.last?.contains(test.1) ?? false)
+            XCTAssertTrue(logger.logs.last?.contains(test.1) ?? false)
         }
     }
     
@@ -71,20 +208,20 @@ class EvaluationTests: XCTestCase {
         
         for test in tests {
             let logger = RecordingLogger()
-            let client = ConfigCatClient(sdkKey: "configcat-sdk-1/JcPbCGl_1E-K9M-fJOyKyQ/JoGwdqJZQ0K2xDy7LnbyOg", pollingMode: PollingModes.autoPoll(), logger: logger, httpEngine: nil, flagOverrides: TestDictionaryDataSource(source: [test.1: test.2], behaviour: .localOverRemote))
+            let client = ConfigCatClient(sdkKey: "configcat-sdk-1/JcPbCGl_1E-K9M-fJOyKyQ/JoGwdqJZQ0K2xDy7LnbyOg", pollingMode: PollingModes.autoPoll(), logger: logger, httpEngine: nil, flagOverrides: TestDictionaryDataSource(source: [test.1: test.2], behaviour: .localOverRemote)).ensureStarted()
             
-            let res = await client.getAnyValue(for: test.0, defaultValue: nil)
+            let res = await client.getValue(for: test.0, defaultValue: Optional<String>.none)
             
-            XCTAssertTrue(Utils.anyEq(a: test.3, b: res))
+            XCTAssertTrue(anyEq(a: test.3, b: res))
             
             if test.3 == nil {
                 let type = SettingValue.fromAnyValue(value: test.2).settingType
                 if test.2 == nil {
-                    XCTAssertTrue(logger.entries.last?.contains("Setting value is missing") ?? false, logger.entries.last ?? "")
+                    XCTAssertTrue(logger.logs.last?.contains("Setting value is missing") ?? false, logger.logs.last ?? "")
                 } else if type == .unknown {
-                    XCTAssertTrue(logger.entries.last?.range(of: "Setting value '[^']+' is of an unsupported type", options: .regularExpression) != nil, logger.entries.last ?? "")
+                    XCTAssertTrue(logger.logs.last?.range(of: "Setting value '[^']+' is of an unsupported type", options: .regularExpression) != nil, logger.logs.last ?? "")
                 } else {
-                    XCTAssertTrue(logger.entries.last?.range(of: "Type mismatch between comparison value '[^']+' and prerequisite flag '[^']+'", options: .regularExpression) != nil)
+                    XCTAssertTrue(logger.logs.last?.range(of: "Type mismatch between comparison value '[^']+' and prerequisite flag '[^']+'", options: .regularExpression) != nil)
                 }
             }
         }
@@ -119,12 +256,12 @@ class EvaluationTests: XCTestCase {
         for test in tests {
             let logger = NoLogger()
             let source = test.3 != nil ? try! BundleResourceDataSource(json: jsonContent, behaviour: test.3!) : nil
-            let client = ConfigCatClient(sdkKey: "configcat-sdk-1/JcPbCGl_1E-K9M-fJOyKyQ/JoGwdqJZQ0K2xDy7LnbyOg", pollingMode: PollingModes.autoPoll(), logger: logger, httpEngine: nil, flagOverrides: source, logLevel: .info)
+            let client = ConfigCatClient(sdkKey: "configcat-sdk-1/JcPbCGl_1E-K9M-fJOyKyQ/JoGwdqJZQ0K2xDy7LnbyOg", pollingMode: PollingModes.autoPoll(), logger: logger, httpEngine: nil, flagOverrides: source, logLevel: .info).ensureStarted()
             
             let user = ConfigCatUser(identifier: test.1, email: test.2)
-            let res = await client.getAnyValue(for: test.0, defaultValue: nil, user: user)
+            let res = await client.getValue(for: test.0, defaultValue: Optional<String>.none, user: user)
             
-            XCTAssertTrue(Utils.anyEq(a: test.4, b: res))
+            XCTAssertTrue(anyEq(a: test.4, b: res))
         }
     }
     
@@ -148,14 +285,14 @@ class EvaluationTests: XCTestCase {
             let logger = NoLogger()
             var client = clientCache[test.0]
             if client == nil {
-                client = ConfigCatClient(sdkKey: test.0, pollingMode: PollingModes.autoPoll(), logger: logger, httpEngine: nil)
+                client = ConfigCatClient(sdkKey: test.0, pollingMode: PollingModes.autoPoll(), logger: logger, httpEngine: nil).ensureStarted()
                 clientCache[test.0] = client
             }
             
             let user = test.2 != nil ? ConfigCatUser(identifier: test.2!, email: test.3, custom: test.4 == nil ? nil : ["PercentageBase": test.4!]) : nil
-            let res = await client!.getAnyValueDetails(for: test.1, defaultValue: nil, user: user)
+            let res = await client!.getValueDetails(for: test.1, defaultValue: Optional<String>.none, user: user)
             
-            XCTAssertTrue(Utils.anyEq(a: test.5, b: res.value), "\(test.5) is not equal to \(String(describing: res.value))")
+            XCTAssertTrue(anyEq(a: test.5, b: res.value), "\(test.5) is not equal to \(String(describing: res.value))")
             XCTAssertEqual(test.6, res.matchedTargetingRule != nil)
             XCTAssertEqual(test.7, res.matchedPercentageOption != nil)
         }
@@ -164,12 +301,12 @@ class EvaluationTests: XCTestCase {
     @available(macOS 10.15, iOS 13, tvOS 13, watchOS 6, *)
     func testObjectAttributeValueConversion() async {
         let logger = RecordingLogger()
-        let client = ConfigCatClient(sdkKey: "configcat-sdk-1/JcPbCGl_1E-K9M-fJOyKyQ/OfQqcTjfFUGBwMKqtyEOrQ", pollingMode: PollingModes.autoPoll(), logger: logger, httpEngine: nil)
+        let client = ConfigCatClient(sdkKey: "configcat-sdk-1/JcPbCGl_1E-K9M-fJOyKyQ/OfQqcTjfFUGBwMKqtyEOrQ", pollingMode: PollingModes.autoPoll(), logger: logger, httpEngine: nil).ensureStarted()
         
         let user = ConfigCatUser(identifier: "12345", custom: ["Custom1": 42])
-        let _ = await client.getAnyValueDetails(for: "boolTextEqualsNumber", defaultValue: nil, user: user)
+        let _ = await client.getValueDetails(for: "boolTextEqualsNumber", defaultValue: Optional<Bool>.none, user: user)
         
-        XCTAssertTrue(logger.entries.last?.contains("Evaluation of condition (User.Custom1 EQUALS '42') for setting 'boolTextEqualsNumber' may not produce the expected result (the User.Custom1 attribute is not a string value, thus it was automatically converted to the string value '42'). Please make sure that using a non-string value was intended.") ?? false)
+        XCTAssertTrue(logger.logs.last?.contains("Evaluation of condition (User.Custom1 EQUALS '42') for setting 'boolTextEqualsNumber' may not produce the expected result (the User.Custom1 attribute is not a string value, thus it was automatically converted to the string value '42'). Please make sure that using a non-string value was intended.") ?? false)
     }
     
     @available(macOS 10.15, iOS 13, tvOS 13, watchOS 6, *)
@@ -276,14 +413,20 @@ class EvaluationTests: XCTestCase {
             let logger = NoLogger()
             var client = clientCache[test.0]
             if client == nil {
-                client = ConfigCatClient(sdkKey: test.0, pollingMode: PollingModes.autoPoll(), logger: logger, httpEngine: nil)
+                client = ConfigCatClient(sdkKey: test.0, pollingMode: PollingModes.autoPoll(), logger: logger, httpEngine: nil).ensureStarted()
                 clientCache[test.0] = client
             }
             
             let user = ConfigCatUser(identifier: test.2,  custom: [test.3: test.4])
-            let res = await client!.getAnyValue(for: test.1, defaultValue: nil, user: user)
-            
-            XCTAssertTrue(Utils.anyEq(a: test.5, b: res))
+            if let expected = test.5 as? Bool {
+                let res = await client!.getValue(for: test.1, defaultValue: Optional<Bool>.none, user: user)
+                XCTAssertEqual(expected, res)
+            } else if let expected = test.5 as? String {
+                let res = await client!.getValue(for: test.1, defaultValue: Optional<String>.none, user: user)
+                XCTAssertEqual(expected, res)
+            } else {
+                XCTFail("Unexpected expected value type: \(type(of: test.5))")
+            }
         }
     }
     
@@ -322,7 +465,7 @@ class EvaluationTests: XCTestCase {
         
         let engine = MockEngine()
         engine.enqueueResponse(response: Response(body: jsonContent, statusCode: 200))
-        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.autoPoll(), logger: NoLogger(), httpEngine: engine)
+        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.autoPoll(), logger: NoLogger(), httpEngine: engine).ensureStarted()
         
         for test in tests {
             let user = ConfigCatUser(identifier: "12345", custom: ["Custom1": test.1])
@@ -339,13 +482,13 @@ class EvaluationTests: XCTestCase {
             ("specialCharactersHashed", "äöüÄÖÜçéèñışğâ¢™✓😀", "äöüÄÖÜçéèñışğâ¢™✓😀"),
         ]
         
-        let client = ConfigCatClient(sdkKey: "configcat-sdk-1/PKDVCLf-Hq-h-kCzMp-L7Q/u28_1qNyZ0Wz-ldYHIU7-g", pollingMode: PollingModes.autoPoll(), logger: NoLogger(), httpEngine: nil)
+        let client = ConfigCatClient(sdkKey: "configcat-sdk-1/PKDVCLf-Hq-h-kCzMp-L7Q/u28_1qNyZ0Wz-ldYHIU7-g", pollingMode: PollingModes.autoPoll(), logger: NoLogger(), httpEngine: nil).ensureStarted()
         
         
         for test in tests {
             let res = await client.getValue(for: test.0, defaultValue: "NOT_CAT", user: ConfigCatUser(identifier: test.1))
             
-            XCTAssertTrue(Utils.anyEq(a: test.2, b: res))
+            XCTAssertTrue(anyEq(a: test.2, b: res))
         }
     }
     
@@ -397,7 +540,7 @@ class EvaluationTests: XCTestCase {
         
         let engine = MockEngine()
         engine.enqueueResponse(response: Response(body: jsonContent, statusCode: 200))
-        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.autoPoll(), logger: NoLogger(), httpEngine: engine)
+        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.autoPoll(), logger: NoLogger(), httpEngine: engine).ensureStarted()
         
         for test in tests {
             let user = ConfigCatUser(identifier: " 12345 ", country: "[\" USA \"]", custom: ["Version": " 1.0.0 ", "Number": " 3 ", "Date": " 1705253400 "])
@@ -447,7 +590,7 @@ class EvaluationTests: XCTestCase {
         
         let engine = MockEngine()
         engine.enqueueResponse(response: Response(body: jsonContent, statusCode: 200))
-        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.autoPoll(), logger: NoLogger(), httpEngine: engine)
+        let client = ConfigCatClient(sdkKey: randomSdkKey(), pollingMode: PollingModes.autoPoll(), logger: NoLogger(), httpEngine: engine).ensureStarted()
         
         for test in tests {
             let user = ConfigCatUser(identifier: "12345", country: "[\"USA\"]", custom: ["Version": "1.0.0", "Number": "3", "Date": "1705253400"])

@@ -1,50 +1,34 @@
 import Foundation
 
 /// Describes a polling mode.
-@objc public protocol PollingMode {
+@objc public protocol PollingMode: Sendable {
     var identifier: String { get }
 }
 
-class AutoPollingMode: PollingMode {
+private let maximumIntervalInSeconds = 365 * 24 * 60 * 60
+
+final class AutoPollingMode: PollingMode {
     let autoPollIntervalInSeconds: Int
     let maxInitWaitTimeInSeconds: Int
 
     init(autoPollIntervalInSeconds: Int, maxInitWaitTimeInSeconds: Int) {
-        self.autoPollIntervalInSeconds = autoPollIntervalInSeconds < 1
-                ? 1
-                : autoPollIntervalInSeconds
-        self.maxInitWaitTimeInSeconds = maxInitWaitTimeInSeconds < 1
-                ? 1
-                : maxInitWaitTimeInSeconds
+        self.autoPollIntervalInSeconds = min(max(autoPollIntervalInSeconds, 1), maximumIntervalInSeconds)
+        self.maxInitWaitTimeInSeconds = min(max(maxInitWaitTimeInSeconds, 1), maximumIntervalInSeconds)
     }
 
-    var identifier: String {
-        get {
-            "a"
-        }
-    }
+    var identifier: String { "a" }
 }
 
-class LazyLoadingMode: PollingMode {
+final class LazyLoadingMode: PollingMode {
     let cacheRefreshIntervalInSeconds: Int
 
     init(cacheRefreshIntervalInSeconds: Int) {
-        self.cacheRefreshIntervalInSeconds = cacheRefreshIntervalInSeconds < 1
-                ? 1
-                : cacheRefreshIntervalInSeconds
+        self.cacheRefreshIntervalInSeconds = min(max(cacheRefreshIntervalInSeconds, 1), maximumIntervalInSeconds)
     }
 
-    var identifier: String {
-        get {
-            "l"
-        }
-    }
+    var identifier: String { "l" }
 }
 
-class ManualPollingMode: PollingMode {
-    var identifier: String {
-        get {
-            "m"
-        }
-    }
+final class ManualPollingMode: PollingMode {
+    var identifier: String { "m" }
 }

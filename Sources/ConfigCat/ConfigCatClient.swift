@@ -10,17 +10,33 @@ import os.log
 }
 
 /// ConfigCat SDK client.
-public final class ConfigCatClient: NSObject, ConfigCatClientProtocol, @unchecked Sendable {
+public final class ConfigCatClient: NSObject, ConfigCatClientProtocol {
     private let log: InternalLogger
     private let flagEvaluator: FlagEvaluator
     private let configService: ConfigService?
     private let sdkKey: String
     private let overrideDataSource: OverrideDataSource?
-    private var snapshotBuilder: SnapshotBuilderProtocol
-    private var closed: Bool = false
+    private let baseUrl: String
+    private let snapshotBuilder: SnapshotBuilderProtocol
+    private let clientState = Locked(ClientState())
 
-    private static let mutex = Mutex()
-    private static var instances: [String: Weak<ConfigCatClient>] = [:]
+    /// This class is only used in Locked context, ensuring thread safety.
+    private final class ClientState: @unchecked Sendable {
+        var initialized: Bool = false
+        var closed: Bool = false
+    }
+
+    /// This class owns its own mutex to protect access to its internal state.
+    private final class ClientRegistry: @unchecked Sendable {
+        private let mutex = Mutex()
+        private var instances: [String: Weak<ConfigCatClient>] = [:]
+
+        func withLock<Result>(_ body: (inout [String: Weak<ConfigCatClient>]) -> Result) -> Result {
+            mutex.withLock { body(&instances) }
+        }
+    }
+
+    private static let registry = ClientRegistry()
 
     init(sdkKey: String,
          pollingMode: PollingMode,
@@ -41,15 +57,10 @@ public final class ConfigCatClient: NSObject, ConfigCatClientProtocol, @unchecke
         overrideDataSource = flagOverrides
         flagEvaluator = FlagEvaluator(log: log, evaluator: RolloutEvaluator(logger: log), hooks: self.hooks)
         self.snapshotBuilder = SnapshotBuilder(flagEvaluator: flagEvaluator, defaultUser: defaultUser, overrideDataSource: overrideDataSource, log: log)
-        
-        if let overrideDataSource = overrideDataSource, overrideDataSource.behaviour == .localOnly {
-            // configService is not needed in localOnly mode
+        self.baseUrl = baseUrl
+
+        if overrideDataSource?.behaviour == .localOnly || !Utils.validateSdkKey(sdkKey: sdkKey, isCustomUrl: !baseUrl.isEmpty) {
             configService = nil
-            hooks?.invokeOnReady(snapshotBuilder: snapshotBuilder, inMemoryResult: InMemoryResult(entry: .empty, cacheState: .hasLocalOverrideFlagDataOnly))
-        } else if !Utils.validateSdkKey(sdkKey: sdkKey, isCustomUrl: !baseUrl.isEmpty) {
-            log.error(eventId: 0, message: "ConfigCat SDK Key '\(sdkKey)' is invalid.")
-            configService = nil
-            hooks?.invokeOnReady(snapshotBuilder: snapshotBuilder, inMemoryResult: InMemoryResult(entry: .empty, cacheState: .noFlagData))
         } else {
             let fetcher = ConfigFetcher(httpEngine: httpEngine ?? URLSessionEngine(session: URLSession(configuration: URLSessionConfiguration.default)),
                     logger: log,
@@ -69,6 +80,25 @@ public final class ConfigCatClient: NSObject, ConfigCatClientProtocol, @unchecke
         }
     }
 
+    func start() {
+        let shouldInit = clientState.withLock { state in
+            guard !state.initialized && !state.closed else { return false }
+            state.initialized = true
+            return true
+        }
+
+        if shouldInit {
+            if let overrideDataSource = overrideDataSource, overrideDataSource.behaviour == .localOnly {
+                self.hooks.invokeOnReady(snapshotBuilder: snapshotBuilder, inMemoryResult: InMemoryResult(entry: .empty, cacheState: .hasLocalOverrideFlagDataOnly))
+            } else if !Utils.validateSdkKey(sdkKey: sdkKey, isCustomUrl: !baseUrl.isEmpty) {
+                log.error(eventId: 0, message: "ConfigCat SDK Key '\(Utils.mask(sdkKey))' is invalid.")
+                self.hooks.invokeOnReady(snapshotBuilder: snapshotBuilder, inMemoryResult: InMemoryResult(entry: .empty, cacheState: .noFlagData))
+            } else {
+                configService?.start()
+            }
+        }
+    }
+
     /**
      Creates a new or gets an already existing `ConfigCatClient` for the given `sdkKey`.
 
@@ -78,25 +108,18 @@ public final class ConfigCatClient: NSObject, ConfigCatClientProtocol, @unchecke
      - Returns: The ConfigCatClient instance.
      */
     @objc public static func get(sdkKey: String, options: ConfigCatOptions? = nil) -> ConfigCatClient {
-        mutex.lock()
-        defer { mutex.unlock() }
-
         let isCustomUrl = !(options?.baseUrl ?? "").isEmpty
         if options?.flagOverrides == nil || options?.flagOverrides?.behaviour != .localOnly {
             assert(Utils.validateSdkKey(sdkKey: sdkKey, isCustomUrl: isCustomUrl), "invalid 'sdkKey' passed to the ConfigCatClient")
         }
         
-        if let client = instances[sdkKey]?.get() {
-            if options != nil {
-                client.log.warning(eventId: 3000, message: String(format: "There is an existing client instance for the specified SDK Key. "
-                    + "No new client instance will be created and the specified configuration action is ignored. "
-                    + "Returning the existing client instance. SDK Key: '%@'.",
-                    sdkKey))
+        let (client, isNew) = registry.withLock { instances in
+            if let existing = instances[sdkKey]?.get() {
+                return (existing, false)
             }
-            return client
-        }
-        let opts = options ?? .default
-        let client = ConfigCatClient(sdkKey: sdkKey,
+
+            let opts = options ?? .default
+            let client = ConfigCatClient(sdkKey: sdkKey,
                                      pollingMode: opts.pollingMode,
                                      logger: opts.logger,
                                      httpEngine: URLSessionEngine(session: URLSession(configuration: opts.sessionConfiguration)),
@@ -108,7 +131,19 @@ public final class ConfigCatClient: NSObject, ConfigCatClientProtocol, @unchecke
                                      defaultUser: opts.defaultUser,
                                      logLevel: opts.logLevel,
                                      offline: opts.offline)
-        instances[sdkKey] = Weak(value: client)
+            instances[sdkKey] = Weak(value: client)
+            return (client, true)
+        }
+
+        if isNew {
+            client.start()
+        } else if options != nil {
+            client.log.warning(eventId: 3000, message: String(format: "There is an existing client instance for the specified SDK Key. "
+                    + "No new client instance will be created and the specified configuration action is ignored. "
+                    + "Returning the existing client instance. SDK Key: '%@'.",
+                    Utils.mask(sdkKey)))
+        }
+
         return client
     }
 
@@ -127,35 +162,43 @@ public final class ConfigCatClient: NSObject, ConfigCatClientProtocol, @unchecke
     }
 
     /// Closes all ConfigCatClient instances.
+    /// Pending completion handlers may be invoked synchronously on the calling thread.
     @objc public static func closeAll() {
-        mutex.lock()
-        defer { mutex.unlock() }
+        let clientsToClose = registry.withLock { instances in
+            let clients = instances
+            instances.removeAll()
+            return clients
+        }
 
-        for item in instances {
+        for item in clientsToClose {
             item.value.get()?.closeResources()
         }
-        instances.removeAll()
     }
 
     /// Hooks for subscribing events.
     @objc public let hooks: Hooks
 
     /// Closes the underlying resources.
+    /// Pending completion handlers may be invoked synchronously on the calling thread.
     @objc public func close() {
-        ConfigCatClient.mutex.lock()
-        defer { ConfigCatClient.mutex.unlock() }
-
-        closeResources()
-        if let weakClient = ConfigCatClient.instances[sdkKey], weakClient.get() == self {
-            ConfigCatClient.instances.removeValue(forKey: sdkKey)
+        ConfigCatClient.registry.withLock { instances in
+            if let weakClient = instances[sdkKey], weakClient.get() == self {
+                instances.removeValue(forKey: sdkKey)
+            }
         }
+        closeResources()
     }
 
     func closeResources() {
-        if !closed {
+        let isClosed = clientState.withLock { state in
+            guard !state.closed else { return true }
+            state.closed = true
+            return false
+        }
+
+        if !isClosed {
             configService?.close()
             hooks.clear()
-            closed = true
         }
     }
 
@@ -166,14 +209,17 @@ public final class ConfigCatClient: NSObject, ConfigCatClientProtocol, @unchecke
     // MARK: ConfigCatClientProtocol
 
     /**
-     Gets the value of a feature flag or setting identified by the given `key`. The generic parameter `Value` represents the type of the desired feature flag or setting. Only the following types are allowed: `String`, `Bool`, `Int`, `Double`, `Any` (both nullable and non-nullable).
+     Gets the value of a feature flag or setting identified by the given `key`. The generic parameter `Value` represents the type of the desired feature flag or setting. Only the following types are allowed: `String`, `Bool`, `Int`, `Double`, `FlagValue` (both nullable and non-nullable).
 
      - Parameter key: The identifier of the feature flag or setting.
      - Parameter defaultValue: In case of any failure, this value will be returned.
      - Parameter user: The user object to identify the caller.
      - Parameter completion: The function which will be called when the feature flag or setting is evaluated.
      */
-    public func getValue<Value>(for key: String, defaultValue: Value, user: ConfigCatUser? = nil, completion: @escaping (Value) -> ()) {
+    #if compiler(>=5.6)
+    @preconcurrency
+    #endif
+    public func getValue<Value: Sendable>(for key: String, defaultValue: Value, user: ConfigCatUser? = nil, completion: @escaping @Sendable (Value) -> ()) {
         assert(!key.isEmpty, "key cannot be empty")
         let evalUser = user ?? snapshotBuilder.defaultUser
         
@@ -189,14 +235,17 @@ public final class ConfigCatClient: NSObject, ConfigCatClientProtocol, @unchecke
     }
 
     /**
-     Gets the value and evaluation details of a feature flag or setting identified by the given `key`. The generic parameter `Value` represents the type of the desired feature flag or setting. Only the following types are allowed: `String`, `Bool`, `Int`, `Double`, `Any` (both nullable and non-nullable).
+     Gets the value and evaluation details of a feature flag or setting identified by the given `key`. The generic parameter `Value` represents the type of the desired feature flag or setting. Only the following types are allowed: `String`, `Bool`, `Int`, `Double`, `FlagValue` (both nullable and non-nullable).
 
      - Parameter key: The identifier of the feature flag or setting.
      - Parameter defaultValue: In case of any failure, this value will be returned.
      - Parameter user: The user object to identify the caller.
      - Parameter completion: The function which will be called when the feature flag or setting is evaluated.
      */
-    public func getValueDetails<Value>(for key: String, defaultValue: Value, user: ConfigCatUser? = nil, completion: @escaping (TypedEvaluationDetails<Value>) -> ()) {
+    #if compiler(>=5.6)
+    @preconcurrency
+    #endif
+    public func getValueDetails<Value: Sendable>(for key: String, defaultValue: Value, user: ConfigCatUser? = nil, completion: @escaping @Sendable (TypedEvaluationDetails<Value>) -> ()) {
         assert(!key.isEmpty, "key cannot be empty")
         let evalUser = user ?? snapshotBuilder.defaultUser
         
@@ -217,28 +266,43 @@ public final class ConfigCatClient: NSObject, ConfigCatClientProtocol, @unchecke
      - Parameter user: The user object to identify the caller.
      - Parameter completion: The function which will be called when the feature flag or setting is evaluated.
      */
-    @objc public func getAllValueDetails(user: ConfigCatUser? = nil, completion: @escaping ([EvaluationDetails]) -> ()) {
+    #if compiler(>=5.6)
+    @preconcurrency
+    #endif
+    @objc public func getAllValueDetailsObjC(user: ConfigCatUser? = nil, completion: @escaping @Sendable ([EvaluationDetails]) -> ()) {
+        getAllEvaluations(user: user) { evaluations in
+            completion(evaluations.map { $0.details })
+        }
+    }
+
+    private func getAllEvaluations(
+        user: ConfigCatUser?,
+        completion: @escaping @Sendable ([(value: FlagValue, details: EvaluationDetails)]) -> Void
+    ) {
         getSettings { result in
             if result.isEmpty {
                 self.log.error(eventId: 1000, message: "Config JSON is not present. Returning empty array.")
                 completion([])
                 return
             }
-            var detailsResult = [EvaluationDetails]()
+            var evaluations = [(value: FlagValue, details: EvaluationDetails)]()
             for key in result.settings.keys {
                 guard let setting = result.settings[key] else {
                     continue
                 }
-                if let details = self.flagEvaluator.evaluateFlag(for: setting, key: key, user: user ?? self.snapshotBuilder.defaultUser, fetchTime: result.fetchTime, settings: result.settings) {
-                    detailsResult.append(details)
+                if let evaluation = self.flagEvaluator.evaluateFlag(for: setting, key: key, user: user ?? self.snapshotBuilder.defaultUser, fetchTime: result.fetchTime, settings: result.settings) {
+                    evaluations.append(evaluation)
                 }
             }
-            completion(detailsResult)
+            completion(evaluations)
         }
     }
 
     /// Gets all the setting keys asynchronously.
-    @objc public func getAllKeys(completion: @escaping ([String]) -> ()) {
+    #if compiler(>=5.6)
+    @preconcurrency
+    #endif
+    @objc public func getAllKeys(completion: @escaping @Sendable ([String]) -> ()) {
         getSettings { result in
             if result.isEmpty {
                 self.log.error(eventId: 1000, message: "Config JSON is not present. Returning empty array.")
@@ -250,7 +314,10 @@ public final class ConfigCatClient: NSObject, ConfigCatClientProtocol, @unchecke
     }
 
     /// Gets the key of a setting and it's value identified by the given Variation ID (analytics)
-    @objc public func getKeyAndValue(for variationId: String, completion: @escaping (KeyValue?) -> ()) {
+    #if compiler(>=5.6)
+    @preconcurrency
+    #endif
+    @objc public func getKeyAndValue(for variationId: String, completion: @escaping @Sendable (KeyValue?) -> ()) {
         getSettings { result in
             if result.isEmpty {
                 self.log.error(eventId: 1000, message: "Config JSON is not present. Returning nil.")
@@ -283,17 +350,17 @@ public final class ConfigCatClient: NSObject, ConfigCatClientProtocol, @unchecke
     
     func getValueForVariationId(variationId: String, setting: Setting) -> ValueResult? {
         if variationId == setting.variationId {
-            return setting.value.toAnyChecked(settingType: setting.settingType)
+            return setting.value.toCheckedValue(settingType: setting.settingType)
         }
         for rule in setting.targetingRules {
             if let servedValue = rule.servedValue {
                 if variationId == servedValue.variationId {
-                    return servedValue.value.toAnyChecked(settingType: setting.settingType)
+                    return servedValue.value.toCheckedValue(settingType: setting.settingType)
                 }
             } else if !rule.percentageOptions.isEmpty {
                 for opt in rule.percentageOptions {
                     if variationId == opt.variationId {
-                        return opt.servedValue.toAnyChecked(settingType: setting.settingType)
+                        return opt.servedValue.toCheckedValue(settingType: setting.settingType)
                     }
                 }
             } else {
@@ -302,30 +369,47 @@ public final class ConfigCatClient: NSObject, ConfigCatClientProtocol, @unchecke
         }
         for opt in setting.percentageOptions {
             if variationId == opt.variationId {
-                return opt.servedValue.toAnyChecked(settingType: setting.settingType)
+                return opt.servedValue.toCheckedValue(settingType: setting.settingType)
             }
         }
         return nil
     }
 
     /// Gets the values of all feature flags or settings asynchronously.
-    @objc public func getAllValues(user: ConfigCatUser? = nil, completion: @escaping ([String: Any]) -> ()) {
-        getSettings { result in
-            if result.isEmpty {
-                self.log.error(eventId: 1000, message: "Config JSON is not present. Returning empty array.")
-                completion([:])
-                return
-            }        
+    #if compiler(>=5.6)
+    @preconcurrency
+    #endif
+    @objc public func getAllValuesObjC(user: ConfigCatUser? = nil, completion: @escaping @Sendable ([String: Any]) -> ()) {
+        getAllEvaluations(user: user) { evaluations in
             var allValues = [String: Any]()
-            for key in result.settings.keys {
-                guard let setting = result.settings[key] else {
-                    continue
-                }
-                if let details = self.flagEvaluator.evaluateFlag(for: setting, key: key, user: user ?? self.snapshotBuilder.defaultUser, fetchTime: result.fetchTime, settings: result.settings) {
-                    allValues[key] = details.value
-                }
+            for evaluation in evaluations {
+                allValues[evaluation.details.key] = evaluation.details.value
             }
             completion(allValues)
+        }
+    }
+
+    /// Gets the values of all feature flags and settings as transferable scalar values.
+    #if compiler(>=5.6)
+    @preconcurrency
+    #endif
+    public func getAllValues(user: ConfigCatUser? = nil, completion: @escaping @Sendable ([String: FlagValue]) -> Void) {
+        getAllEvaluations(user: user) { evaluations in
+            var values = [String: FlagValue]()
+            for evaluation in evaluations {
+                values[evaluation.details.key] = evaluation.value
+            }
+            completion(values)
+        }
+    }
+
+    /// Gets transferable values and evaluation details of all feature flags and settings.
+    #if compiler(>=5.6)
+    @preconcurrency
+    #endif
+    public func getAllValueDetails(user: ConfigCatUser? = nil, completion: @escaping @Sendable ([TypedEvaluationDetails<FlagValue>]) -> Void) {
+        getAllEvaluations(user: user) { evaluations in
+            completion(evaluations.map { TypedEvaluationDetails(value: $0.value, details: $0.details) })
         }
     }
 
@@ -335,7 +419,10 @@ public final class ConfigCatClient: NSObject, ConfigCatClientProtocol, @unchecke
 
      - Parameter completion: The function which will be called when refresh completed successfully.
      */
-    @objc public func forceRefresh(completion: @escaping (RefreshResult) -> ()) {
+    #if compiler(>=5.6)
+    @preconcurrency
+    #endif
+    @objc public func forceRefresh(completion: @escaping @Sendable (RefreshResult) -> ()) {
         if let configService = configService {
             configService.refresh(completion: completion)
         } else {
@@ -380,14 +467,22 @@ public final class ConfigCatClient: NSObject, ConfigCatClientProtocol, @unchecke
     public func waitForReady() async -> ClientCacheState {
         // withCheckedContinuation sometimes crashes on iOS 18.0. See https://github.com/RevenueCat/purchases-ios/pull/4286
         await withUnsafeContinuation { continuation in
-            hooks.addOnReady { state in
-                continuation.resume(returning: state)
+            if let configService = configService {
+                configService.waitForReady { state in
+                    continuation.resume(returning: state)
+                }
+                return
             }
+            if let overrideDataSource = overrideDataSource, overrideDataSource.behaviour == .localOnly {
+                continuation.resume(returning: .hasLocalOverrideFlagDataOnly)
+                return
+            }
+            continuation.resume(returning: .noFlagData)
         }
     }
     #endif
 
-    func getSettings(completion: @escaping (SettingsResult) -> Void) {
+    func getSettings(completion: @escaping @Sendable (SettingsResult) -> Void) {
         if let overrideDataSource = overrideDataSource, overrideDataSource.behaviour == .localOnly {
             completion(SettingsResult(settings: overrideDataSource.getOverrides(), fetchTime: .distantPast))
             return
@@ -399,17 +494,13 @@ public final class ConfigCatClient: NSObject, ConfigCatClientProtocol, @unchecke
         if let overrideDataSource = overrideDataSource {
             if overrideDataSource.behaviour == .localOverRemote {
                 configService.settings { result in
-                    completion(SettingsResult(settings: result.settings.merging(overrideDataSource.getOverrides()) { (_, new) in
-                        new
-                    }, fetchTime: result.fetchTime))
+                    completion(result.withOverrides(overrideDataSource.getOverrides(), preferOverrides: true))
                 }
                 return
             }
             if overrideDataSource.behaviour == .remoteOverLocal {
                 configService.settings { result in
-                    completion(SettingsResult(settings: result.settings.merging(overrideDataSource.getOverrides()) { (current, _) in
-                        current
-                    }, fetchTime: result.fetchTime))
+                    completion(result.withOverrides(overrideDataSource.getOverrides(), preferOverrides: false))
                 }
                 return
             }
@@ -421,12 +512,12 @@ public final class ConfigCatClient: NSObject, ConfigCatClientProtocol, @unchecke
     
     /// Sets the default user.
     @objc public func setDefaultUser(user: ConfigCatUser) {
-        snapshotBuilder.defaultUser = user
+        snapshotBuilder.setDefaultUser(user: user)
     }
 
     /// Sets the default user to null.
     @objc public func clearDefaultUser() {
-        snapshotBuilder.defaultUser = nil
+        snapshotBuilder.setDefaultUser(user: nil)
     }
 
     /// Configures the client to allow HTTP requests.
